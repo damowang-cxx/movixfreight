@@ -5,6 +5,22 @@ import { FedexRelayConnector } from '../connectors/fedex-relay.connector';
 import { UpsOfficialConnector, UpsRequestError } from '../connectors/ups-official.connector';
 import { mapFedexTrack, mapUpsTrack } from './tracking.mapper';
 import { TrackingService } from './tracking.service';
+import { trackingWeightProbe, weightProbeConfig } from './tracking-weight-probe';
+
+test('temporary weight probe extracts only numeric weight fields from the requested package', () => {
+  const result: any = { events: [{ occurredAt: new Date('2026-11-30T10:00:00Z') }] };
+  const ups = trackingWeightProbe({ trackResponse: { shipment: [{ package: [
+    { trackingNumber: '1ZOTHER', weight: { weight: '99', unitOfMeasurement: 'KGS' } },
+    { trackingNumber: '1ZWATCH', weight: { weight: '15.7', unitOfMeasurement: 'KGS' }, address: { name: 'PRIVATE_PERSON' } },
+  ] }] } }, 'UPS_OFFICIAL', '1ZWATCH', result);
+  assert.deepEqual(ups.weightFields, [{ path: '$.weight.weight', value: '15.7', unit: 'KGS' }]);
+  assert.ok(!JSON.stringify(ups).includes('PRIVATE_PERSON'));
+  assert.ok(!JSON.stringify(ups).includes('99'));
+  const fedex = trackingWeightProbe({ output: { completeTrackResults: [{ trackingNumber: 'WATCH', trackResults: [{ trackingNumberInfo: { trackingNumber: 'WATCH' }, packageWeight: { value: 16, units: 'KG' } }] }] } }, 'FEDEX_RELAY', 'WATCH', result);
+  assert.deepEqual(fedex.weightFields, [{ path: '$.packageWeight.value', value: '16', unit: 'KG' }]);
+  assert.equal(weightProbeConfig({ TRACK_WEIGHT_PROBE_ORDER_NOS: 'ORD-1,ORD-2', TRACK_WEIGHT_PROBE_UNTIL: '2026-12-14T00:00:00Z' } as any, new Date('2026-11-30T00:00:00Z'))?.orderNos.length, 2);
+  assert.equal(weightProbeConfig({ TRACK_WEIGHT_PROBE_ORDER_NOS: 'ORD-1', TRACK_WEIGHT_PROBE_UNTIL: '2026-11-29T00:00:00Z' } as any, new Date('2026-11-30T00:00:00Z')), null);
+});
 
 test('FedEx scans normalize from master number and keep carrier descriptions', () => {
   const result = mapFedexTrack({ output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL', description: 'Delivered' }, scanEvents: [{ date: '2026-09-01T10:00:00+02:00', eventType: 'IT', eventDescription: 'In transit', scanLocation: { city: 'Paris', countryCode: 'FR' } }, { date: '2026-09-02T13:00:00+02:00', eventType: 'DL', eventDescription: 'Delivered', scanLocation: { city: 'Lyon', countryCode: 'FR' } }] }] }] } }, ['876123'])[0];
@@ -90,6 +106,7 @@ test('customer tracking detail hides carrier diagnostics while admin retains the
   const db: any = {
     order: { findFirst: async () => ({ id: 'order1', orderNo: 'ORD-1', shipmentStatus: 'GENERATED', carrierTrackingNumber: '123456', trackingRecords: [record] }) },
     shipmentTracking: { findMany: async () => [{ orderId: 'order1', status: 'IN_TRANSIT', syncStatus: 'READY', lastSyncedAt: record.lastSyncedAt, publicMessage: null, technicalError: 'PRIVATE_ERROR' }] },
+    connectorCallLog: { findMany: async () => [{ createdAt: new Date(), requestPayload: { trackingNumber: '123456' }, responsePayload: { status: 'IN_TRANSIT', eventCount: 1, weightProbe: { weightFields: [{ path: '$.weight', value: '15.7', unit: 'KG' }] } } }] },
   };
   const service = new TrackingService(db, {} as any, {} as any, {} as any, {} as any);
   const customer = await service.detail('ORD-1', 'owner', true);
@@ -100,6 +117,8 @@ test('customer tracking detail hides carrier diagnostics while admin retains the
   const admin = await service.detail('ORD-1', undefined, true, true);
   assert.equal(admin.packages[0].events[0].description, 'PRIVATE_CARRIER_EVENT');
   assert.equal(admin.packages[0].carrier_status_code, 'SECRET_CODE');
+  assert.equal(admin.weight_samples[0].weightFields[0].value, '15.7');
+  assert.ok(!JSON.stringify(customer).includes('15.7'));
 });
 
 test('successful polling stores scans once, preserves order status and stops delivered scans', async () => {
@@ -121,6 +140,27 @@ test('successful polling stores scans once, preserves order status and stops del
   await service.syncDue(); await service.syncDue();
   assert.equal(calls, 1); assert.equal(row.status, 'DELIVERED'); assert.equal(row.nextSyncAt, null);
   assert.equal(events.size, 1); assert.equal(row.order.shipmentStatus, 'GENERATED'); assert.equal(logs[0]?.operation, 'TRACK_SHIPMENT');
+});
+
+test('watched delivered order keeps a bounded follow-up query and logs weight candidates without changing order weight', async () => {
+  const oldNos = process.env.TRACK_WEIGHT_PROBE_ORDER_NOS;
+  const oldUntil = process.env.TRACK_WEIGHT_PROBE_UNTIL;
+  process.env.TRACK_WEIGHT_PROBE_ORDER_NOS = 'ORD-WATCH';
+  process.env.TRACK_WEIGHT_PROBE_UNTIL = new Date(Date.now() + 7 * 86400_000).toISOString();
+  try {
+    const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', nextSyncAt: new Date(0), failureCount: 0, order: { orderNo: 'ORD-WATCH', shipmentStatus: 'GENERATED', supplierActualWeightKg: null, supplierRouteSnapshot: null, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
+    const logs: any[] = [];
+    const db: any = { shipmentTracking: { findMany: async () => [{ id: row.id, status: row.status, order: { orderNo: row.order.orderNo } }], updateMany: async () => ({ count: 1 }), findUniqueOrThrow: async () => row, update: async ({ data }: any) => Object.assign(row, data) }, shipmentTrackingEvent: { upsert: async () => {} }, connectorCallLog: { create: async ({ data }: any) => logs.push(data) }, $transaction: async (callback: any) => callback(db) };
+    const fedex: any = { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => ({ output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL' }, packageWeight: { value: '15.7', units: 'KG' }, scanEvents: [{ date: '2026-11-30T10:00:00Z', eventType: 'DL' }] }] }] } }) };
+    await new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, fedex, {} as any, {} as any).syncDue();
+    assert.equal(row.status, 'DELIVERED');
+    assert.ok(row.nextSyncAt > new Date());
+    assert.deepEqual(logs[0].responsePayload.weightProbe.weightFields, [{ path: '$.packageWeight.value', value: '15.7', unit: 'KG' }]);
+    assert.equal(row.order.supplierActualWeightKg, null);
+  } finally {
+    if (oldNos === undefined) delete process.env.TRACK_WEIGHT_PROBE_ORDER_NOS; else process.env.TRACK_WEIGHT_PROBE_ORDER_NOS = oldNos;
+    if (oldUntil === undefined) delete process.env.TRACK_WEIGHT_PROBE_UNTIL; else process.env.TRACK_WEIGHT_PROBE_UNTIL = oldUntil;
+  }
 });
 
 test('polling error retains last successful status, then cancellation suppresses polling', async () => {

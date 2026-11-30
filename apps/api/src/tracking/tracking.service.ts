@@ -9,6 +9,7 @@ import { DpdRelayConfig } from '../connectors/dpd-relay.config';
 import { DpdRelayConnector, DpdRequestError } from '../connectors/dpd-relay.connector';
 import { mapDpdTrack } from '../connectors/dpd-relay.tracking';
 import { mapFedexTrack, mapUpsTrack, type TrackingResult, type TrackingStatus } from './tracking.mapper';
+import { trackingWeightProbe, weightProbeConfig } from './tracking-weight-probe';
 
 const TERMINAL: TrackingStatus[] = ['DELIVERED', 'RETURNED'];
 const ORDER_ACTIVE = ['GENERATED', 'RECEIVED', 'RETURNED'] as const;
@@ -56,7 +57,12 @@ export class TrackingService {
     const order = await this.prisma.order.findFirst({ where: { ...(orderNo ? { orderNo: orderId } : { id: orderId }), ...(customerId ? { customerId } : {}) }, select: { id: true, orderNo: true, shipmentStatus: true, carrierTrackingNumber: true, boxes: { select: { id: true, boxNo: true, carrierTrackingNumber: true } }, trackingRecords: { include: { box: { select: { boxNo: true } }, events: { orderBy: { occurredAt: 'desc' } } }, orderBy: { createdAt: 'asc' } } } });
     if (!order) throw new NotFoundException('运单不存在或无权访问');
     const summary = (await this.listSummaries([order.id], admin)).get(order.id);
-    return { shipment_id: order.orderNo, transfer_number: order.carrierTrackingNumber, status: order.shipmentStatus === 'CANCELLED' ? 'CANCELLED' : summary.status, sync_status: order.shipmentStatus === 'CANCELLED' ? 'STOPPED' : summary.syncStatus, last_synced_at: summary.lastSyncedAt, message: summary.message, ...(admin ? { technical_error: summary.technicalError } : {}), packages: order.trackingRecords.map(record => ({ box_no: record.box?.boxNo ?? null, tracking_number: record.trackingNumber, status: record.status, sync_status: record.syncStatus, last_synced_at: record.lastSyncedAt, message: record.publicMessage, ...(admin ? { carrier_status_code: record.carrierStatusCode, carrier_description: record.carrierDescription, next_sync_at: record.nextSyncAt, technical_error: record.technicalError } : {}), events: record.events.map(event => ({ occurred_at: event.occurredAt, status: event.status, description: admin ? event.description : publicTrackingDescriptions[event.status as TrackingStatus] ?? publicTrackingDescriptions.UNKNOWN, city: event.city, state: event.state, country_code: event.countryCode, ...(admin ? { carrier_status_code: event.carrierStatusCode } : {}) })) })) };
+    const weightSamples = admin ? (await this.prisma.connectorCallLog.findMany({ where: { orderId: order.id, operation: 'TRACK_SHIPMENT', status: 'SUCCESS' }, select: { createdAt: true, requestPayload: true, responsePayload: true }, orderBy: { createdAt: 'desc' }, take: 500 }))
+      .flatMap(call => {
+        const payload = call.responsePayload as any;
+        return payload?.weightProbe ? [{ observed_at: call.createdAt, tracking_number: (call.requestPayload as any)?.trackingNumber ?? null, status: payload.status, event_count: payload.eventCount, ...payload.weightProbe }] : [];
+      }) : [];
+    return { shipment_id: order.orderNo, transfer_number: order.carrierTrackingNumber, status: order.shipmentStatus === 'CANCELLED' ? 'CANCELLED' : summary.status, sync_status: order.shipmentStatus === 'CANCELLED' ? 'STOPPED' : summary.syncStatus, last_synced_at: summary.lastSyncedAt, message: summary.message, ...(admin ? { technical_error: summary.technicalError, weight_samples: weightSamples } : {}), packages: order.trackingRecords.map(record => ({ box_no: record.box?.boxNo ?? null, tracking_number: record.trackingNumber, status: record.status, sync_status: record.syncStatus, last_synced_at: record.lastSyncedAt, message: record.publicMessage, ...(admin ? { carrier_status_code: record.carrierStatusCode, carrier_description: record.carrierDescription, next_sync_at: record.nextSyncAt, technical_error: record.technicalError } : {}), events: record.events.map(event => ({ occurred_at: event.occurredAt, status: event.status, description: admin ? event.description : publicTrackingDescriptions[event.status as TrackingStatus] ?? publicTrackingDescriptions.UNKNOWN, city: event.city, state: event.state, country_code: event.countryCode, ...(admin ? { carrier_status_code: event.carrierStatusCode } : {}) })) })) };
   }
 
   async requestRefresh(orderId: string) {
@@ -79,6 +85,8 @@ export class TrackingService {
     const cutoff = new Date(Date.now() - 90 * 86400_000);
     const orders = await this.prisma.order.findMany({ where: { createdAt: { gte: cutoff }, shipmentStatus: { in: [...ORDER_ACTIVE] }, trackingRecords: { none: {} }, OR: [{ labels: { some: { trackingNumber: { not: null } } } }, { boxes: { some: { carrierTrackingNumber: { not: null } } } }, { carrierTrackingNumber: { not: null } }] }, select: { id: true }, orderBy: { createdAt: 'desc' }, take: 100 });
     for (const order of orders) await this.ensureOrderTargets(order.id);
+    const probe = weightProbeConfig();
+    if (probe) await this.prisma.shipmentTracking.updateMany({ where: { order: { orderNo: { in: probe.orderNos }, shipmentStatus: { in: [...ORDER_ACTIVE] } }, status: { in: TERMINAL }, nextSyncAt: null, OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: new Date(Date.now() - 24 * 60 * 60_000) } }] }, data: { nextSyncAt: new Date() } });
   }
 
   private async ensureOrderTargets(orderId: string) {
@@ -94,8 +102,12 @@ export class TrackingService {
   }
 
   async syncDue(limit = 10) {
-    const due = await this.prisma.shipmentTracking.findMany({ where: { nextSyncAt: { lte: new Date() }, order: { shipmentStatus: { in: [...ORDER_ACTIVE] } } }, select: { id: true }, orderBy: { nextSyncAt: 'asc' }, take: limit });
-    for (const row of due) await this.syncOne(row.id);
+    const due = await this.prisma.shipmentTracking.findMany({ where: { nextSyncAt: { lte: new Date() }, order: { shipmentStatus: { in: [...ORDER_ACTIVE] } } }, select: { id: true, status: true, order: { select: { orderNo: true } } }, orderBy: { nextSyncAt: 'asc' }, take: limit });
+    const probe = weightProbeConfig();
+    for (const row of due) {
+      if (TERMINAL.includes(row.status as TrackingStatus) && !probe?.orderNos.includes(row.order.orderNo)) await this.prisma.shipmentTracking.update({ where: { id: row.id }, data: { nextSyncAt: null } });
+      else await this.syncOne(row.id);
+    }
   }
 
   private async syncOne(id: string) {
@@ -104,34 +116,41 @@ export class TrackingService {
     if (claim.count !== 1) return;
     const row = await this.prisma.shipmentTracking.findUniqueOrThrow({ where: { id }, include: { order: { include: { service: { include: { supplier: true } } } } } });
     const snapshot = row.order.supplierRouteSnapshot as any; const supplier = row.order.service.supplier;
+    const probe = weightProbeConfig();
+    const watching = Boolean(probe?.orderNos.includes(row.order.orderNo));
     try {
       if (snapshot?.driverCode && (snapshot.driverCode !== supplier.driverCode || snapshot.supplierId !== supplier.id || snapshot.supplierCode !== supplier.code || snapshot.environment !== supplier.environment)) throw new Error('订单供应商连接或环境与创建时不一致');
       let result: TrackingResult;
+      let rawResponse: unknown = null;
       if (row.driverCode === 'FEDEX_RELAY') {
         const state = this.fedexConfig.status(supplier.code, true);
         if (!state.configured || state.environment.toUpperCase() !== supplier.environment) throw new Error('FedEx 原供应商 profile 未就绪或环境不匹配');
         const token = await this.fedex.getAccessToken(supplier.code);
-        result = mapFedexTrack(await this.fedex.track(token.accessToken, [row.trackingNumber], supplier.code), [row.trackingNumber])[0]!;
+        rawResponse = await this.fedex.track(token.accessToken, [row.trackingNumber], supplier.code);
+        result = mapFedexTrack(rawResponse, [row.trackingNumber])[0]!;
       } else if (row.driverCode === 'UPS_OFFICIAL') {
         const profile = this.upsConfig.connection(supplier.code, supplier.environment);
         if (snapshot?.accountFingerprint && snapshot.accountFingerprint !== this.upsConfig.accountFingerprint(profile)) throw new Error('UPS 原寄件账号与创建时不一致');
         const token = await this.ups.getAccessToken(supplier.code, profile);
-        try { result = mapUpsTrack((await this.ups.track(profile, token, row.trackingNumber)).body, row.trackingNumber); }
+        try { rawResponse = (await this.ups.track(profile, token, row.trackingNumber)).body; result = mapUpsTrack(rawResponse, row.trackingNumber); }
         catch (error) { if (error instanceof UpsRequestError && error.upstreamStatus === 404) result = mapUpsTrack({}, row.trackingNumber); else throw error; }
       } else if (row.driverCode === 'DPD_RELAY_UK' && this.dpdConfig && this.dpd) {
         const profile = this.dpdConfig.connection(supplier.code, supplier.environment);
         if (snapshot?.accountFingerprint !== this.dpdConfig.accountFingerprint(profile)) throw new Error('DPD 原账号或发件仓已改变');
-        result = mapDpdTrack((await this.dpd.track(profile, row.trackingNumber)).body, row.trackingNumber);
+        rawResponse = (await this.dpd.track(profile, row.trackingNumber)).body;
+        result = mapDpdTrack(rawResponse, row.trackingNumber);
       } else throw new Error('当前供应商驱动未实现轨迹查询');
       const status = result.status === 'UNKNOWN' && !result.events.length ? 'LABEL_CREATED' : result.status;
       const nextMinutes = status === 'LABEL_CREATED' ? 120 : status === 'EXCEPTION' ? 120 : 60;
+      const sample = watching ? trackingWeightProbe(rawResponse, row.driverCode, row.trackingNumber, result) : null;
+      const continueAfterTerminal = Boolean(watching && probe && Date.now() + 24 * 60 * 60_000 < probe.until.getTime());
       await this.prisma.$transaction(async tx => {
         for (const event of result.events) {
           const eventKey = createHash('sha256').update(JSON.stringify([event.occurredAt.toISOString(), event.carrierStatusCode, event.description, event.city, event.state, event.countryCode])).digest('hex');
           await tx.shipmentTrackingEvent.upsert({ where: { trackingId_eventKey: { trackingId: id, eventKey } }, update: {}, create: { trackingId: id, eventKey, ...event } });
         }
-        await tx.shipmentTracking.update({ where: { id }, data: { status, carrierStatusCode: result.carrierStatusCode, carrierDescription: result.carrierDescription, syncStatus: result.events.length ? 'READY' : 'NO_EVENTS', publicMessage: result.events.length ? null : '承运商暂未提供扫描记录', technicalError: null, lastSyncedAt: new Date(), nextSyncAt: TERMINAL.includes(status as TrackingStatus) ? null : new Date(Date.now() + nextMinutes * 60_000), claimedAt: null, failureCount: 0 } });
-        await tx.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'SUCCESS', httpStatus: 200, requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: { status, eventCount: result.events.length } } });
+        await tx.shipmentTracking.update({ where: { id }, data: { status, carrierStatusCode: result.carrierStatusCode, carrierDescription: result.carrierDescription, syncStatus: result.events.length ? 'READY' : 'NO_EVENTS', publicMessage: result.events.length ? null : '承运商暂未提供扫描记录', technicalError: null, lastSyncedAt: new Date(), nextSyncAt: TERMINAL.includes(status as TrackingStatus) ? continueAfterTerminal ? new Date(Date.now() + 24 * 60 * 60_000) : null : new Date(Date.now() + nextMinutes * 60_000), claimedAt: null, failureCount: 0 } });
+        await tx.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'SUCCESS', httpStatus: 200, requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: { status, eventCount: result.events.length, ...(sample ? { weightProbe: sample } : {}) } } });
       });
     } catch (error) {
       const count = row.failureCount + 1; const delay = Math.min(24 * 60, 15 * 2 ** Math.min(count, 6));
