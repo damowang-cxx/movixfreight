@@ -112,6 +112,28 @@ export class ProductsService {
       return { id: supplier.id, code: supplier.code, name: supplier.name, environment: supplier.environment, driverCode: supplier.driverCode, carrier: supplier.carrier, countries: [...new Set(supplier.countryRoutes.flatMap((route) => route.countries.map((country) => country.countryCode)))].sort(), hasCountryRoutes: supplier.countryRoutes.length > 0, unifiedPricingStatus };
     });
   }
+  async customerOrderableSuppliers() {
+    const suppliers = await this.prisma.supplier.findMany({
+      where: { enabled: true, environment: ChannelEnvironment.PRODUCTION, carrier: { enabled: true }, services: { some: { enabled: true } }, countryRoutes: { some: { enabled: true } } },
+      select: { id: true, carrier: { select: { code: true, name: true } }, services: { where: { enabled: true }, select: { name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    return suppliers.map((supplier) => ({ id: supplier.id, name: supplier.services.map((service) => service.name).join(' / ') || supplier.carrier.name, carrier: supplier.carrier }));
+  }
+  async publicOrderRoute(supplierId: string, countryInput: string) {
+    const resolved = await this.resolveCustomerOrderRoute(supplierId, countryInput);
+    const { addressLineLimit, shipmentOptions, declarationRequired } = resolved.route.fieldSchema;
+    return {
+      destinationCountryCode: resolved.destinationCountryCode,
+      supplier: { id: resolved.supplier.id, carrier: { code: resolved.supplier.carrier.code, name: resolved.supplier.carrier.name } },
+      route: { routeType: resolved.route.routeType, fieldSchema: { addressLineLimit, shipmentOptions, declarationRequired } },
+      service: { id: resolved.service.id, code: resolved.service.code, name: resolved.service.name, currency: resolved.service.currency, measurementMethod: resolved.service.measurementMethod, allowsMultiPiece: resolved.service.allowsMultiPiece, minPieces: resolved.service.minPieces },
+    };
+  }
+  async resolveCustomerOrderRoute(supplierId: string, countryInput: string) {
+    try { return await this.resolveOrderRoute(supplierId, countryInput, false); }
+    catch { throw new ConflictException('该目的国线路暂不可用，请联系客服核查'); }
+  }
   async resolveOrderRoute(supplierId: string, countryInput: string, allowSandbox: boolean) {
     const countryCode = await this.resolveCountryCode(countryInput);
     const supplier = await this.prisma.supplier.findFirst({ where: { id: supplierId, enabled: true, carrier: { enabled: true }, ...(allowSandbox ? {} : { environment: ChannelEnvironment.PRODUCTION }) }, include: { carrier: true, services: { where: { enabled: true }, select: { id: true, code: true, name: true, currency: true, measurementMethod: true, allowsMultiPiece: true, minPieces: true } }, countryRoutes: { where: { enabled: true, countries: { some: { countryCode } } }, include: { countries: true, service: true } } } });

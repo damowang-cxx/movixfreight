@@ -32,7 +32,7 @@ test('超过十分钟未领取的面单任务显示为待核查，并仅向管�
 test('供应商未接入自动打单时显示已阻止而非伪造面单状态', () => {
   const summary = service().dispatchSummary({ shipmentStatus: ShipmentStatus.SUBMITTED, labels: [], dispatchJob: { status: ShipmentDispatchJobStatus.BLOCKED, stage: 'UNSUPPORTED', reasonCode: 'DRIVER_NOT_SUPPORTED', publicMessage: '当前供应商连接暂不支持自动生成面单', updatedAt: new Date() } }, false);
   assert.equal(summary.status, 'BLOCKED');
-  assert.equal(summary.message, '当前供应商连接暂不支持自动生成面单');
+  assert.equal(summary.message, '当前服务暂不支持自动生成面单');
   assert.equal(summary.retryAllowed, false);
 });
 
@@ -44,6 +44,6 @@ test('取消结果未知优先于旧的已完成面单任务，不能错误显�
 
 test('建单结果未知时显示人工核查说明且禁止重试', () => {
   const result = service().dispatchSummary({ shipmentStatus: ShipmentStatus.UNKNOWN, labels: [], dispatchJob: { status: ShipmentDispatchJobStatus.UNKNOWN, publicMessage: '请按系统订单号向渠道商核查，勿重复提交。' } }, false);
-  assert.equal(result.message, '请按系统订单号向渠道商核查，勿重复提交。');
+  assert.equal(result.message, '订单处理结果待确认，请勿重复下单并联系管理员核查');
   assert.equal(result.retryAllowed, false);
 });

@@ -149,7 +149,7 @@ curl -I http://127.0.0.1:3302/
 curl -I http://127.0.0.1:3303/
 ```
 
-`/api/health/ready` 必须显示 API、数据库和生产 profile 已就绪；Redis 与 Worker 运行状态需结合 `docker compose ... ps` 和 Worker 日志确认。Worker 正常运行但不需要监听公网端口。
+`/api/health/ready` 只公开 API 与数据库就绪状态。生产供应商连接、Redis 与 Worker 状态需在服务器上通过配置检查、`docker compose ... ps` 和 Worker 日志确认。Worker 正常运行但不需要监听公网端口。
 
 ## 4. 替换 `movixfreight.com` 的宿主机 Nginx 配置
 

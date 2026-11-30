@@ -70,13 +70,12 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
       const detail = this.errorDetail(error);
       const stage = (await this.prisma.shipmentDispatchJob.findUnique({ where: { orderId }, select: { stage: true } }))?.stage;
       const validationFailed = stage === 'VALIDATING';
-      const safeDetail = this.safeSupplierError(error);
       const pdfFailure = order?.shipmentStatus === ShipmentStatus.GENERATED;
       const publicMessage = pdfFailure ? '运单已生成，PDF 处理失败；可再次预览/下载仅重做本地转换' : status === ShipmentDispatchJobStatus.UNKNOWN
         ? '供应商处理结果未知，请勿重复下单并联系管理员核查'
         : validationFailed
-          ? `供应商校验未通过${safeDetail ? `：${safeDetail}` : '，请检查收件信息、申报信息或服务配置'}`
-          : `供应商拒绝生成面单${safeDetail ? `：${safeDetail}` : '，请检查订单信息'}`;
+          ? '运单校验未通过，请检查收件信息与申报信息；如仍失败请联系管理员核查'
+          : '面单生成失败，请联系管理员核查订单信息';
       await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status, stage: status === ShipmentDispatchJobStatus.UNKNOWN ? 'UNKNOWN' : 'FAILED', reasonCode: pdfFailure ? 'LABEL_PROCESSING_FAILED' : status === ShipmentDispatchJobStatus.UNKNOWN ? 'SUPPLIER_RESULT_UNKNOWN' : validationFailed ? 'VALIDATION_REJECTED' : 'SUPPLIER_REJECTED', publicMessage, errorMessage: detail, completedAt: new Date() } });
     }
   }
@@ -125,23 +124,6 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
       try { return JSON.stringify(response).slice(0, 2_000); } catch { return error.message; }
     }
     return error instanceof Error ? error.message : '未知供应商错误';
-  }
-
-  private safeSupplierError(error: unknown) {
-    const response = error instanceof Error && 'getResponse' in error && typeof (error as any).getResponse === 'function' ? (error as any).getResponse() : undefined;
-    const candidates = response && typeof response === 'object' ? [(response as any).errors, (response as any).message] : [response];
-    const values: string[] = [];
-    const visit = (value: unknown) => {
-      if (values.length >= 3 || value === null || value === undefined) return;
-      if (typeof value === 'string') { const text = value.replace(/https?:\/\/\S+/gi, '').trim(); if (text) values.push(text.slice(0, 180)); return; }
-      if (Array.isArray(value)) { value.forEach(visit); return; }
-      if (typeof value === 'object') {
-        const item = value as Record<string, unknown>;
-        visit(item.message ?? item.localizedMessage ?? item.description ?? item.code);
-      }
-    };
-    candidates.forEach(visit);
-    return [...new Set(values)].join('；');
   }
 
   private async redisAvailable() {

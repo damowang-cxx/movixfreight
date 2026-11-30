@@ -17,12 +17,14 @@ async function bootstrap() {
   app.setGlobalPrefix('api');
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }));
 
-  const config = new DocumentBuilder()
-    .setTitle('Movix Freight API')
-    .setDescription('中国至欧洲尾程打单、计费与账单管理 API')
-    .setVersion('v1')
-    .build();
-  SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, config));
+  if (process.env.NODE_ENV !== 'production') {
+    const config = new DocumentBuilder()
+      .setTitle('Movix Freight API')
+      .setDescription('中国至欧洲尾程打单、计费与账单管理 API')
+      .setVersion('v1')
+      .build();
+    SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, config));
+  }
 
   await app.listen(Number(process.env.PORT ?? 3000));
 }

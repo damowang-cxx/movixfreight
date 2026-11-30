@@ -78,6 +78,30 @@ test('customer tracking lookup is scoped by customer and an untracked order has 
   await assert.rejects(service.detail('ORD-1', 'other', true), /无权访问/);
 });
 
+test('customer tracking detail hides carrier diagnostics while admin retains them', async () => {
+  const record = {
+    box: { boxNo: 'BOX-1' }, trackingNumber: '123456', status: 'IN_TRANSIT', syncStatus: 'READY',
+    lastSyncedAt: new Date('2026-11-30T00:00:00Z'), publicMessage: null,
+    carrierStatusCode: 'SECRET_CODE', carrierDescription: 'PRIVATE_CARRIER_RESPONSE',
+    nextSyncAt: new Date('2026-11-30T01:00:00Z'), technicalError: 'PRIVATE_ERROR',
+    events: [{ occurredAt: new Date('2026-11-30T00:00:00Z'), status: 'IN_TRANSIT',
+      description: 'PRIVATE_CARRIER_EVENT', city: 'Paris', state: null, countryCode: 'FR', carrierStatusCode: 'SECRET_EVENT_CODE' }],
+  };
+  const db: any = {
+    order: { findFirst: async () => ({ id: 'order1', orderNo: 'ORD-1', shipmentStatus: 'GENERATED', carrierTrackingNumber: '123456', trackingRecords: [record] }) },
+    shipmentTracking: { findMany: async () => [{ orderId: 'order1', status: 'IN_TRANSIT', syncStatus: 'READY', lastSyncedAt: record.lastSyncedAt, publicMessage: null, technicalError: 'PRIVATE_ERROR' }] },
+  };
+  const service = new TrackingService(db, {} as any, {} as any, {} as any, {} as any);
+  const customer = await service.detail('ORD-1', 'owner', true);
+  assert.equal(customer.packages[0].events[0].description, '运输中');
+  for (const privateValue of ['SECRET_CODE', 'PRIVATE_CARRIER_RESPONSE', 'PRIVATE_ERROR', 'PRIVATE_CARRIER_EVENT', 'SECRET_EVENT_CODE']) {
+    assert.ok(!JSON.stringify(customer).includes(privateValue), privateValue);
+  }
+  const admin = await service.detail('ORD-1', undefined, true, true);
+  assert.equal(admin.packages[0].events[0].description, 'PRIVATE_CARRIER_EVENT');
+  assert.equal(admin.packages[0].carrier_status_code, 'SECRET_CODE');
+});
+
 test('successful polling stores scans once, preserves order status and stops delivered scans', async () => {
   const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', nextSyncAt: new Date(0), failureCount: 0, order: { shipmentStatus: 'GENERATED', supplierRouteSnapshot: { driverCode: 'FEDEX_RELAY', supplierId: 'supplier1', supplierCode: 'FEDEX1', environment: 'PRODUCTION' }, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
   const events = new Map<string, any>(); const logs: any[] = []; let calls = 0;

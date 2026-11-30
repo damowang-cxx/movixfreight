@@ -24,7 +24,7 @@ export class CustomerPortalController {
   }
   @Get('notifications') notifications(@CurrentUser() customer: AuthPrincipal) { return this.balanceAlerts.listCustomerNotifications(customer.sub); }
   @Get('services') async services(@CurrentUser() customer: AuthPrincipal) { const account = await this.customers.getPortalAccount(customer.sub); if (account.status === 'FROZEN') throw new ForbiddenException('冻结客户不可查询下单服务'); return this.products.customerServices(); }
-  @Get('declaration-fields') declarationFields() { return this.settings.declarationFields(); }
+  @Get('declaration-fields') async declarationFields() { const settings = await this.settings.declarationFields(); return { fields: settings.fields }; }
   @Get('countries') countries() { return this.pricing.countries(); }
   @Post('notifications/:notificationId/read') markRead(@CurrentUser() customer: AuthPrincipal, @Param('notificationId') notificationId: string) { return this.balanceAlerts.markCustomerNotificationRead(customer.sub, notificationId); }
 }

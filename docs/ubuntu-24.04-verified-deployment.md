@@ -163,7 +163,7 @@ curl -I http://127.0.0.1:3342/
 docker compose --env-file .env.production -f docker-compose.server.yml logs --tail=100 api worker
 ```
 
-`/api/health/ready` 内 `workerEnabled: false` 是 API 容器的正常状态；独立 Worker 容器应使用 `DISPATCH_WORKER_ENABLED=true`。
+`/api/health/ready` 只公开 API 与数据库就绪状态；独立 Worker 容器应使用 `DISPATCH_WORKER_ENABLED=true`，并通过容器状态和日志核对。
 
 ## 7. 宿主机 Nginx
 

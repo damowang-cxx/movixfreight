@@ -1,5 +1,5 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { BillingMethod, CostBillingUnit, CostPostcodeRuleType, PriceVersionStatus, Prisma, ProfitMode, ProfitScope } from '@prisma/client';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
+import { BillingMethod, ChannelEnvironment, CostBillingUnit, CostPostcodeRuleType, PriceVersionStatus, Prisma, ProfitMode, ProfitScope } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { calculateCustomerQuote, calculateSupplierPriceColumnCost, calculateVolumeM3, calculateVolumetricWeightKg, maxChargeableWeight, type ProfitRule } from '@movix/pricing-engine';
 import * as XLSX from 'xlsx';
@@ -80,6 +80,13 @@ export class PricingService {
     const { version: profitVersion, row: profitRow } = await this.resolveProfitVersion(customerId, serviceId, destination, now, service.code);
     const activeFuelSurcharges = service.supplier.carrier.fuelSurcharges; if (activeFuelSurcharges.length > 1) throw new ConflictException(`尾程渠道 ${service.supplier.carrier.name} 存在多个有效燃油费率，请先修正燃油费时间区间`); const activeFuelSurcharge = activeFuelSurcharges[0]; const normalizedPostcode = this.normalizePostcode(postcode); const remoteMatched = Boolean(service.remoteFeeEnabled && service.remoteAreaTemplate && normalizedPostcode && service.remoteAreaTemplate.rules.some((rule) => rule.countryCode === destination && (rule.ruleType === 'EXACT' ? normalizedPostcode === this.normalizePostcode(rule.ruleValue) : normalizedPostcode.startsWith(this.normalizePostcode(rule.ruleValue))))); const customerQuote = calculateCustomerQuote(supplier.supplierBaseFreight, { mode: profitRow.mode === ProfitMode.PERCENT_OF_COST ? 'PERCENT_OF_COST' : 'FIXED_AMOUNT', value: profitRow.value.toString() } satisfies ProfitRule, { fuelPercent: activeFuelSurcharge?.percent.toString(), remoteFee: remoteMatched ? service.remoteFeeAmount?.toString() : undefined }); const total = new Prisma.Decimal(customerQuote.total).plus(supplier.registrationFee).plus(supplier.operationFee).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2);
     return { currency: table.currency, countryCode: destination, postcode, billingMethod: service.billingMethod, totalVolumeM3: volumesM3.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)).toDecimalPlaces(6).toFixed(6), calculatedChargeableWeightsKg: quotedWeightsKg, costVersion: table.versionNo, priceColumn: { countryCode: rate.countryCode, postcodeRuleType: rate.postcodeRuleType, postcodeRuleStart: rate.postcodeRuleStart, postcodeRuleEnd: rate.postcodeRuleEnd }, profitVersion: profitVersion.versionNo, profitVersionId: profitVersion.id, profitScope: profitVersion.scope, profitScopeTargetId: profitVersion.scopeTargetId, profitRule: { countryCode: profitRow.countryCode, mode: profitRow.mode, value: profitRow.value.toString() }, remoteMatched, remoteTemplateCode: remoteMatched ? service.remoteAreaTemplate?.code : undefined, fuelSurcharge: activeFuelSurcharge ? { percent: activeFuelSurcharge.percent.toString(), effectiveFrom: activeFuelSurcharge.effectiveFrom, effectiveTo: activeFuelSurcharge.effectiveTo } : null, ...supplier, ...customerQuote, total };
+  }
+
+  async quoteForCustomerUse(customerId: string, serviceId: string, countryCode: string, chargeableWeightsKg: string[], postcode?: string, boxes: QuoteBoxDimensions[] = []) {
+    const available = await this.prisma.service.findFirst({ where: { id: serviceId, enabled: true, supplier: { enabled: true, environment: ChannelEnvironment.PRODUCTION, carrier: { enabled: true } } }, select: { id: true } });
+    if (!available) throw new NotFoundException('当前服务不可下单');
+    try { return await this.quote(customerId, serviceId, countryCode, chargeableWeightsKg, postcode, boxes); }
+    catch { throw new UnprocessableEntityException('当前服务暂无法报价，请联系管理员核查'); }
   }
 
   profitServices() { return this.prisma.service.findMany({ include: { supplier: { include: { carrier: true } }, _count: { select: { profitVersions: true } } }, orderBy: { createdAt: 'desc' } }); }
