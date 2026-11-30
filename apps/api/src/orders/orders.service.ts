@@ -263,16 +263,16 @@ export class OrdersService {
   async getLabelForAdmin(orderId: string, labelId: string) { const label = await this.prisma.shipmentLabel.findFirst({ where: { id: labelId, orderId }, select: { id: true, trackingNumber: true, contentType: true, content: true, sourceContent: true } }); if (!label) throw new NotFoundException('面单不存在'); return this.upsLabels ? this.upsLabels.ensure(label) : label; }
   async getForCustomer(customerId: string, orderId: string) {
     const order = await this.prisma.order.findFirst({ where: { id: orderId, customerId }, select: {
-      id: true, orderNo: true, carrierTrackingNumber: true, clientReference: true, currency: true, estimatedChargeableKg: true, prechargedAmount: true, finalReceivableAmount: true, shipmentStatus: true, feeStatus: true, recipientName: true, recipientCompany: true, recipientPhone: true, recipientCountryCode: true, recipientPostcode: true, recipientCity: true, recipientState: true, recipientAddressRaw: true, createdAt: true,
+      id: true, orderNo: true, carrierTrackingNumber: true, clientReference: true, currency: true, estimatedChargeableKg: true, supplierActualWeightKg: true, prechargedAmount: true, finalReceivableAmount: true, shipmentStatus: true, feeStatus: true, recipientName: true, recipientCompany: true, recipientPhone: true, recipientCountryCode: true, recipientPostcode: true, recipientCity: true, recipientState: true, recipientAddressRaw: true, recipientAddressLine1: true, recipientAddressLine2: true, recipientAddressLine3: true, createdAt: true,
       service: { select: { code: true, name: true } },
-      boxes: { select: { id: true, boxNo: true, carrierTrackingNumber: true, weightKg: true, lengthCm: true, widthCm: true, heightCm: true, items: { select: { id: true, chineseName: true, englishName: true, material: true, originCountryCode: true, harmonizedCode: true, sku: true, quantity: true, unitDeclaredValue: true, declaredValueCurrency: true } } } },
+      boxes: { select: { id: true, boxNo: true, carrierTrackingNumber: true, weightKg: true, lengthCm: true, widthCm: true, heightCm: true, items: { select: { id: true, chineseName: true, englishName: true, material: true, originCountryCode: true, harmonizedCode: true, sku: true, itemWeightKg: true, itemLengthCm: true, itemWidthCm: true, itemHeightCm: true, quantity: true, unitDeclaredValue: true, declaredValueCurrency: true } } } },
       labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true,
     } });
     if (!order) throw new NotFoundException('订单不存在');
     return {
       id: order.id, orderNo: order.orderNo, carrierTrackingNumber: order.carrierTrackingNumber,
       clientReference: order.clientReference, currency: order.currency,
-      estimatedChargeableKg: order.estimatedChargeableKg, prechargedAmount: order.prechargedAmount,
+      estimatedChargeableKg: order.estimatedChargeableKg, supplierActualWeightKg: order.supplierActualWeightKg, prechargedAmount: order.prechargedAmount,
       finalReceivableAmount: order.finalReceivableAmount, shipmentStatus: order.shipmentStatus,
       feeStatus: order.feeStatus, createdAt: order.createdAt,
       service: { code: order.service.code, name: order.service.name },
@@ -280,10 +280,11 @@ export class OrdersService {
       recipientPhone: order.recipientPhone, recipientCountryCode: order.recipientCountryCode,
       recipientPostcode: order.recipientPostcode, recipientCity: order.recipientCity,
       recipientState: order.recipientState, recipientAddressRaw: order.recipientAddressRaw,
+      recipientAddressLine1: order.recipientAddressLine1, recipientAddressLine2: order.recipientAddressLine2, recipientAddressLine3: order.recipientAddressLine3,
       boxes: order.boxes.map((box) => ({
         id: box.id, boxNo: box.boxNo, carrierTrackingNumber: box.carrierTrackingNumber,
         weightKg: box.weightKg, lengthCm: box.lengthCm, widthCm: box.widthCm, heightCm: box.heightCm,
-        items: box.items.map((item) => ({ id: item.id, chineseName: item.chineseName, englishName: item.englishName, material: item.material, originCountryCode: item.originCountryCode, harmonizedCode: item.harmonizedCode, sku: item.sku, quantity: item.quantity, unitDeclaredValue: item.unitDeclaredValue, declaredValueCurrency: item.declaredValueCurrency })),
+        items: box.items.map((item) => ({ id: item.id, chineseName: item.chineseName, englishName: item.englishName, material: item.material, originCountryCode: item.originCountryCode, harmonizedCode: item.harmonizedCode, sku: item.sku, itemWeightKg: item.itemWeightKg, itemLengthCm: item.itemLengthCm, itemWidthCm: item.itemWidthCm, itemHeightCm: item.itemHeightCm, quantity: item.quantity, unitDeclaredValue: item.unitDeclaredValue, declaredValueCurrency: item.declaredValueCurrency })),
       })),
       labels: order.labels.map((label) => ({ id: label.id, trackingNumber: label.trackingNumber, contentType: label.contentType, box: label.box ? { boxNo: label.box.boxNo } : null, createdAt: label.createdAt })),
       dispatch: this.dispatchSummary(order, false),

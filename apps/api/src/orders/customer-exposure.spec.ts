@@ -40,24 +40,30 @@ test('客户线路不返回供应商连接、账号指纹或接口参数', async
 
 test('客户订单列表和详情不返回成本快照或供应商调用日志', async () => {
   const selected: any[] = [];
-  const order = {
+  const order: any = {
     id: 'order1', orderNo: 'ORD-1', carrierTrackingNumber: null, currency: 'EUR', recipientCountryCode: 'ES',
-    prechargedAmount: '10.99', finalReceivableAmount: null, estimatedChargeableKg: '16.000', shipmentStatus: 'SUBMITTED', feeStatus: 'PRECHARGED', createdAt: new Date(),
+    prechargedAmount: '10.99', finalReceivableAmount: null, estimatedChargeableKg: '16.000', supplierActualWeightKg: null, shipmentStatus: 'SUBMITTED', feeStatus: 'PRECHARGED', createdAt: new Date(),
     service: { code: 'PUBLIC', name: 'FedEx 服务', supplier: { code: 'private-supplier' } },
     labels: [{ id: 'label1', trackingNumber: 'TRACK-1', contentType: 'application/pdf', box: { boxNo: 'BOX-1', supplierSecret: 'private-box' }, createdAt: new Date(), content: 'private-label-content' }],
-    boxes: [{ id: 'box1', boxNo: 'BOX-1', carrierTrackingNumber: 'TRACK-1', weightKg: '15.500', lengthCm: '20', widthCm: '15', heightCm: '10', supplierCost: 'private-box-cost', items: [{ id: 'item1', chineseName: '样品', englishName: 'Sample', material: null, originCountryCode: null, harmonizedCode: null, sku: null, quantity: 1, unitDeclaredValue: '1.00', declaredValueCurrency: 'EUR', supplierData: 'private-item' }] }],
+    boxes: [{ id: 'box1', boxNo: 'BOX-1', carrierTrackingNumber: 'TRACK-1', weightKg: '15.500', lengthCm: '20', widthCm: '15', heightCm: '10', supplierCost: 'private-box-cost', items: [{ id: 'item1', chineseName: '样品', englishName: 'Sample', material: null, originCountryCode: null, harmonizedCode: null, sku: null, itemWeightKg: '0.500', quantity: 1, unitDeclaredValue: '1.00', declaredValueCurrency: 'EUR', supplierData: 'private-item' }] }],
     dispatchJob: { status: 'PENDING', stage: 'QUEUED', publicMessage: '正在排队', errorMessage: 'private-connector-error', updatedAt: new Date() },
     supplierRouteSnapshot: { accountFingerprint: 'private-fingerprint' }, feeLines: [{ snapshot: { costVersion: 'private-cost' } }], connectorCalls: [{ requestPayload: { token: 'private-token' } }], supplierFinalCost: '7.20',
   };
   const prisma = { order: {
     findMany: async (query: any) => { selected.push(query.select); return [order]; },
-    findFirst: async (query: any) => { selected.push(query.select); return order; },
+    findFirst: async (query: any) => { assert.deepEqual(query.where, { id: 'order1', customerId: 'customer1' }); selected.push(query.select); return order; },
   } };
   const orders = new OrdersService(prisma as any, {} as any, {} as any, {} as any);
   for (const result of [await orders.listForCustomer('customer1'), await orders.getForCustomer('customer1', 'order1')]) {
     assert.equal(JSON.stringify(result).includes('private-'), false);
   }
   for (const selection of selected) for (const key of ['supplierRouteSnapshot', 'feeLines', 'connectorCalls', 'supplierFinalCost']) assert.equal(key in selection, false);
+  const detail = await orders.getForCustomer('customer1', 'order1');
+  assert.equal(detail.estimatedChargeableKg, '16.000');
+  assert.equal(detail.supplierActualWeightKg, null);
+  assert.equal(detail.boxes[0].items[0].itemWeightKg, '0.500');
+  order.supplierActualWeightKg = '15.700';
+  assert.equal((await orders.getForCustomer('customer1', 'order1')).supplierActualWeightKg, '15.700');
 });
 
 test('客户创建订单响应不返回 ORM 内部字段', async () => {
