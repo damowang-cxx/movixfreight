@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
+import { PDFDocument } from 'pdf-lib';
 import { randomBytes } from 'crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
@@ -63,7 +64,7 @@ function sanitize(value: unknown, profile: DpdRelayProfile, response = false): u
 
 function loadOrder(file: string, reference: string, productCode: string) {
   const input = JSON.parse(readFileSync(file, 'utf8'));
-  if (!Array.isArray(input.boxes) || input.boxes.length !== 1) throw new Error('测试订单必须恰好有一箱');
+  if (!Array.isArray(input.boxes) || input.boxes.length < 1 || input.boxes.length > 999) throw new Error('测试订单箱数须在 1–999 之间');
   return {
     orderNo: reference, recipientCountryCode: 'GB', recipientName: input.recipientName,
     recipientPhone: input.recipientPhone, recipientPostcode: input.recipientPostcode,
@@ -97,7 +98,8 @@ function minimalShipmentPayload(full: ReturnType<typeof buildDpdShipment>) {
     'ConsigneeName', 'ConsigneeContact', 'ConsigneeAdd1', 'ConsigneeCity', 'ConsigneePin', 'ConsigneeTelno', 'ConsigneeMobile',
     'VendorName', 'ServiceName', 'ProductCode', 'Dox_Spx', 'Pieces',
     'Weight', 'Content', 'Currency', 'ShipmentValue'] as const;
-  return Object.fromEntries(fields.map(key => [key, full[key]])) as Pick<typeof full, typeof fields[number]>;
+  const payload = Object.fromEntries(fields.map(key => [key, full[key]])) as Pick<typeof full, typeof fields[number]>;
+  return full.Dimensions ? { ...payload, Dimensions: full.Dimensions } : payload;
 }
 
 function reserveLogFile(logFile: string, currentRequest?: unknown) {
@@ -263,11 +265,15 @@ async function main() {
         }
       }
       if (pdf) {
-        const pdfFile = resolve(directory, `${reference}.pdf`);
+        let labelPages: number | null = null;
+        try { labelPages = (await PDFDocument.load(pdf)).getPageCount(); } catch { /* 保留原始 PDF 供诊断。 */ }
+        log.labelPages = labelPages;
+        const complete = Number(payload.Pieces) === 1 || labelPages === Number(payload.Pieces);
+        const pdfFile = resolve(directory, complete ? `${reference}.pdf` : `${reference}-unconfirmed.pdf`);
         writeFileSync(pdfFile, pdf, { flag: 'wx', mode: 0o600 });
-        log.labelFile = pdfFile;
+        log[complete ? 'labelFile' : 'unconfirmedLabelFile'] = pdfFile;
         log.labelBytes = pdf.length;
-        log.status = 'SUCCESS_WITH_PDF';
+        log.status = complete ? 'SUCCESS_WITH_PDF' : 'AWB_WITH_INCOMPLETE_PDF';
       } else log.status = 'AWB_WITHOUT_PDF';
     }
   } catch (error) {

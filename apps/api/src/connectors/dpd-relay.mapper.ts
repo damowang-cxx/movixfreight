@@ -11,14 +11,17 @@ const required = (value: unknown, name: string, limit: number) => {
 };
 
 export function buildDpdShipment(order: DpdOrder, p: DpdRelayProfile) {
-  if (order.recipientCountryCode !== 'GB' || order.boxes.length !== 1) throw new BadRequestException('DPD 英国本土首期仅支持 GB 一票一件');
-  const box = order.boxes[0]!;
-  const items = box.items;
+  if (order.recipientCountryCode !== 'GB' || order.boxes.length < 1 || order.boxes.length > 999) throw new BadRequestException('DPD 英国本土仅支持 GB，件数须在 1–999 之间');
+  if (order.boxes.some(box => !box.weightKg.gt(0))) throw new BadRequestException('DPD 每件实重必须大于 0');
+  if (order.boxes.length > 1 && order.boxes.some(box => [box.weightKg, box.lengthCm, box.widthCm, box.heightCm].some(value => !value.gt(0) || value.gt(100)))) throw new BadRequestException('DPD 多件订单每件重量和长宽高必须大于 0 且不超过 100');
+  const totalWeight = order.boxes.reduce((sum, box) => sum.plus(box.weightKg), new Prisma.Decimal(0));
+  if (totalWeight.gt('9999.999')) throw new BadRequestException('DPD 整票实重超过接口 Weight 字段上限');
+  const items = order.boxes.flatMap(box => box.items);
   if (!items.length || items.some(item => !item.englishName || !item.quantity || !item.unitDeclaredValue || !item.declaredValueCurrency)) throw new BadRequestException('DPD 商品英文名、数量、单价和申报币种不能为空');
   const currencies = [...new Set(items.map(item => item.declaredValueCurrency))];
   if (currencies.length !== 1) throw new BadRequestException('DPD 一票货物只能使用一种申报币种');
   const value = items.reduce((sum, item) => sum.plus(new Prisma.Decimal(item.unitDeclaredValue!).mul(item.quantity!)), new Prisma.Decimal(0));
-  const content = required(items.map(item => item.englishName).join(', '), '货物内容', 150);
+  const content = required([...new Set(items.map(item => item.englishName))].join(', '), '货物内容', 150);
   const recipientPhone = required(order.recipientPhone, '收件电话', 40);
   const productCode = required((order.supplierRouteSnapshot as any)?.carrierServiceType, '路由 ProductCode', 5);
   const address1 = required(order.recipientAddressLine1, '收件地址第一行', 30);
@@ -38,8 +41,12 @@ export function buildDpdShipment(order: DpdOrder, p: DpdRelayProfile) {
     ConsigneePin: required(order.recipientPostcode, '收件邮编', 10),
     ConsigneeTelno: recipientPhone, ConsigneeMobile: recipientPhone,
     VendorName: p.vendorName, ServiceName: p.serviceName, ProductCode: productCode,
-    Dox_Spx: 'SPX', Pieces: '1', Weight: box.weightKg.toFixed(3), Content: content,
+    Dox_Spx: 'SPX', Pieces: String(order.boxes.length), Weight: totalWeight.toFixed(3), Content: content,
     Currency: currencies[0], ShipmentValue: value.toFixed(2),
+    ...(order.boxes.length > 1 ? { Dimensions: order.boxes.map(box => ({
+      ActualWeight: box.weightKg.toFixed(3), Vol_WeightL: box.lengthCm.toFixed(3),
+      Vol_WeightW: box.widthCm.toFixed(3), Vol_WeightH: box.heightCm.toFixed(3),
+    })) } : {}),
   };
 }
 

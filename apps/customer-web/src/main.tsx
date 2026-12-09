@@ -440,7 +440,7 @@ function Portal({ account, notifications, orders, request, refresh }: any) {
       </Space>
     </Modal>
     <Modal open={Boolean(exportOrders)} title={`批量导出面单 · ${exportOrders?.length ?? 0} 票`} closable={!exportBusy} maskClosable={!exportBusy} keyboard={!exportBusy} onCancel={() => { if (!exportBusy) setExportOrders(null); }} footer={<Space><Button disabled={exportBusy} onClick={() => setExportOrders(null)}>关闭</Button>{!exportResult && <Button type="primary" loading={exportBusy} disabled={!exportTotal} onClick={() => void exportLabels()}>导出 ZIP</Button>}</Space>}>
-      <Typography.Paragraph>所选订单共有 {exportTotal} 张可用面单。每票订单的各箱面单会分别存入 ZIP 文件。</Typography.Paragraph>
+      <Typography.Paragraph>所选订单共有 {exportTotal} 张可用面单。每票订单的面单 PDF 会存入 ZIP 文件；整票 PDF 可能包含多页。</Typography.Paragraph>
       {exportBusy && <Typography.Text type="secondary">正在下载 {exportProgress} / {exportTotal} 张面单…</Typography.Text>}
       {!exportBusy && !exportResult && !exportTotal && <Alert type="warning" showIcon message="所选订单尚无可导出的面单" />}
       {exportResult && <Space direction="vertical" style={{ width: '100%' }}>

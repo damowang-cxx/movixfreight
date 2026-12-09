@@ -150,7 +150,7 @@ export class ProductsService {
     if (supplier.driverCode === 'DPD_RELAY_UK') {
       if (countryCode !== 'GB') throw new ConflictException('DPD 英国本土仅支持 GB 目的国');
       if (route.routeType !== 'DEFAULT' || route.customsMode !== 'NONE' || (route.fieldConfig as any)?.shipmentOptions?.length) throw new ConflictException('DPD 英国本土路由必须为 DEFAULT，且不启用跨境清关或特殊选项');
-      if (route.service.allowsMultiPiece || route.service.minPieces !== 1) throw new ConflictException('DPD 英国本土服务必须设置为一票一件');
+      if (route.service.minPieces < 1 || route.service.minPieces > 999) throw new ConflictException('DPD 英国本土服务最小件数必须在 1–999 之间');
       if (!route.carrierServiceType || route.carrierServiceType.length > 5) throw new ConflictException('DPD 路由 ProductCode 必须填写文档中的产品代码（最长 5 字符），不能填写产品名称或连接编号');
     }
     return { destinationCountryCode: countryCode, shipperCountryCode: upsProfile?.shipper.countryCode ?? (dpdProfile ? 'GB' : undefined), accountFingerprint: upsProfile ? this.upsConfig.accountFingerprint(upsProfile) : dpdProfile ? this.dpdConfig?.accountFingerprint(dpdProfile) : undefined, supplier: { id: supplier.id, code: supplier.code, name: supplier.name, environment: supplier.environment, driverCode: supplier.driverCode, carrier: supplier.carrier }, route: { id: route.id, code: route.code, name: route.name, routeType: route.routeType, carrierServiceType: route.carrierServiceType, countryCodes: route.countries.map((item) => item.countryCode), fieldSchema: routeFieldSchema(supplier.driverCode, route.customsMode, route.fieldConfig as Record<string, unknown>, route.routeType) }, service: { id: route.service.id, code: route.service.code, name: route.service.name, currency: route.service.currency, measurementMethod: route.service.measurementMethod, allowsMultiPiece: route.service.allowsMultiPiece, minPieces: route.service.minPieces } };
@@ -222,7 +222,8 @@ export class ProductsService {
     if (supplier.driverCode === 'FEDEX_RELAY' && await this.prisma.service.count({ where: { supplierId: supplier.id, enabled: true } })) throw new ConflictException('FedEx 供应商连接只能保留一个启用的统一计价服务；请直接维护现有服务，而不要新建第二个服务');
     if (data.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && (!data.volumetricDivisor || Number(data.volumetricDivisor) <= 0)) throw new ConflictException('实重与材积重取大时必须设置大于 0 的计抛系数');
     const config = supplier.businessConfig as Record<string, unknown>; const modes = config.allowedServiceModes;
-    if (supplier.driverCode === 'DPD_RELAY_UK' && (data.allowsMultiPiece || (data.minPieces ?? 1) !== 1)) throw new ConflictException('DPD 英国本土首期仅支持一票一件');
+    if (supplier.driverCode === 'DPD_RELAY_UK' && ((data.minPieces ?? 1) < 1 || (data.minPieces ?? 1) > 999)) throw new ConflictException('DPD 英国本土服务最小件数必须在 1–999 之间');
+    if (supplier.driverCode === 'DPD_RELAY_UK' && !data.allowsMultiPiece && (data.minPieces ?? 1) !== 1) throw new ConflictException('仅一件服务的最小件数必须为 1');
     if (Array.isArray(modes) && !modes.includes(data.allowsMultiPiece ? 'MULTI_PIECE' : 'SINGLE_ONLY')) throw new ConflictException('该供应商接口不允许所选件数模式');
     // 新订单的实际承运商 serviceType 由供应商国家路由维护；该字段仅保留给历史订单和未迁移数据兼容。
     return this.prisma.service.create({ data: { ...data, minPieces: data.minPieces ?? 1, chargeableWeightScale: data.chargeableWeightScale ?? 3, remoteFeeEnabled: data.remoteFeeEnabled ?? false } });
@@ -235,6 +236,15 @@ export class ProductsService {
       if (existing) throw new ConflictException('FedEx 供应商连接已有启用的统一计价服务；请先停用它，再启用此服务');
     }
     return this.prisma.service.update({ where: { id: serviceId }, data: { enabled } });
+  }
+  async setServicePieces(serviceId: string, allowsMultiPiece: boolean) {
+    const service = await this.prisma.service.findUnique({ where: { id: serviceId }, include: { supplier: true } });
+    if (!service) throw new NotFoundException('服务不存在');
+    if (service.supplier.driverCode !== 'DPD_RELAY_UK') throw new BadRequestException('该操作仅适用于 DPD 英国本土服务');
+    if (!allowsMultiPiece && service.minPieces !== 1) throw new ConflictException('仅一件服务的最小件数必须为 1');
+    const modes = (service.supplier.businessConfig as Record<string, unknown>)?.allowedServiceModes;
+    if (Array.isArray(modes) && !modes.includes(allowsMultiPiece ? 'MULTI_PIECE' : 'SINGLE_ONLY')) throw new ConflictException('请先在供应商连接业务参数中启用所选件数模式');
+    return this.prisma.service.update({ where: { id: serviceId }, data: { allowsMultiPiece } });
   }
   remoteTemplates() { return this.prisma.remoteAreaTemplate.findMany({ include: { rules: true, _count: { select: { services: true } } }, orderBy: { createdAt: 'desc' } }); }
   async createRemoteTemplate(data: { code: string; name: string; description?: string; rules: { countryCode: string; ruleType: 'EXACT' | 'PREFIX'; ruleValue: string }[] }) { if (!data.rules.length) throw new ConflictException('偏远地址模板至少需要一条邮编规则'); return this.prisma.remoteAreaTemplate.create({ data: { code: data.code, name: data.name, description: data.description, rules: { create: data.rules.map((rule) => ({ ...rule, countryCode: rule.countryCode.toUpperCase(), ruleValue: rule.ruleValue.toUpperCase().replaceAll(' ', '') })) } }, include: { rules: true } }); }

@@ -264,7 +264,7 @@ export class OrdersService {
       },
     });
     if (!order) throw new NotFoundException('订单不存在');
-    return { ...order, carrierTrackingNumber: this.displayTrackingNumber(order), boxes: order.boxes.map(box => ({ ...box, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? box.carrierTrackingNumber : box.carrierTrackingNumber })), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
+    return { ...order, carrierTrackingNumber: this.displayTrackingNumber(order), boxes: order.boxes.map(box => ({ ...box, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? (order.boxes.length === 1 ? box.carrierTrackingNumber : null) : box.carrierTrackingNumber })), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
   }
   async getLabelForAdmin(orderId: string, labelId: string) { const label = await this.prisma.shipmentLabel.findFirst({ where: { id: labelId, orderId }, select: { id: true, trackingNumber: true, contentType: true, content: true, sourceContent: true } }); if (!label) throw new NotFoundException('面单不存在'); return this.upsLabels ? this.upsLabels.ensure(label) : label; }
   async getForCustomer(customerId: string, orderId: string) {
@@ -288,7 +288,7 @@ export class OrdersService {
       recipientState: order.recipientState, recipientAddressRaw: order.recipientAddressRaw,
       recipientAddressLine1: order.recipientAddressLine1, recipientAddressLine2: order.recipientAddressLine2, recipientAddressLine3: order.recipientAddressLine3,
       boxes: order.boxes.map((box) => ({
-        id: box.id, boxNo: box.boxNo, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? box.carrierTrackingNumber : box.carrierTrackingNumber,
+        id: box.id, boxNo: box.boxNo, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? (order.boxes.length === 1 ? box.carrierTrackingNumber : null) : box.carrierTrackingNumber,
         weightKg: box.weightKg, lengthCm: box.lengthCm, widthCm: box.widthCm, heightCm: box.heightCm,
         items: box.items.map((item) => ({ id: item.id, chineseName: item.chineseName, englishName: item.englishName, material: item.material, originCountryCode: item.originCountryCode, harmonizedCode: item.harmonizedCode, sku: item.sku, itemWeightKg: item.itemWeightKg, itemLengthCm: item.itemLengthCm, itemWidthCm: item.itemWidthCm, itemHeightCm: item.itemHeightCm, quantity: item.quantity, unitDeclaredValue: item.unitDeclaredValue, declaredValueCurrency: item.declaredValueCurrency })),
       })),
@@ -341,8 +341,8 @@ export class OrdersService {
     return { ...base, status, stage: job.stage ?? null, message: admin ? job.publicMessage ?? fallback : fallback, reasonCode: job.reasonCode ?? null, lastActivityAt: job.updatedAt, ...(admin && job.errorMessage ? { technicalDetail: job.errorMessage } : {}) };
   }
   private assertDpdInput(input: CreateOrderInput) {
-    if (!input.recipientPhone?.trim() || input.boxes.length !== 1) throw new BadRequestException('DPD 英国本土需要收件电话，且首期仅支持一票一件');
-    if (!input.recipientName?.trim() || Array.from(input.recipientName.trim()).length > 30) throw new BadRequestException('DPD 收件人姓名对应 DestinationName，必须填写且最长 30 字符');
+    if (!input.recipientPhone?.trim() || input.boxes.length < 1 || input.boxes.length > 999) throw new BadRequestException('DPD 英国本土需要收件电话，件数必须在 1–999 之间');
+    if (!input.recipientName?.trim() || Array.from(input.recipientName.trim()).length > 40) throw new BadRequestException('DPD 收件人姓名必须填写且最长 40 字符');
   }
   private assertBoxEstimates(input: CreateOrderInput) {
     const estimates = input.boxes.map((box) => box.estimatedChargeableKg);

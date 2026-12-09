@@ -98,12 +98,12 @@ export function routeFieldSchema(driverCode: string, customsMode: string, fieldC
 export const connectorDrivers: ConnectorDriverDefinition[] = [
   {
     code: 'DPD_RELAY_UK', name: 'DPD 英国本土（渠道商接口）', carrierCodes: ['DPD'],
-    description: '通过渠道商 Awbentry 接口创建英国本土单件运单；需配置账号、DPD 服务代码和固定英国发件仓。',
-    capabilities: { autoCreate: true, cancel: true, addressLineLimit: 30, perBoxLabels: true },
+    description: '通过渠道商 Awbentry 接口创建英国本土单件或多件运单；需配置账号、DPD 服务代码和固定英国发件仓。',
+    capabilities: { autoCreate: true, cancel: true, addressLineLimit: 30, perBoxLabels: false },
     serviceModeField: 'allowedServiceModes',
     allowedCountryCodes: ['GB'],
     businessFields: [
-      { key: 'allowedServiceModes', label: '服务可选件数模式', type: 'MULTI_SELECT', defaultValue: ['SINGLE_ONLY'], options: [{ value: 'SINGLE_ONLY', label: '仅一件' }] },
+      { key: 'allowedServiceModes', label: '服务可选件数模式', type: 'MULTI_SELECT', defaultValue: ['SINGLE_ONLY', 'MULTI_PIECE'], options: [{ value: 'SINGLE_ONLY', label: '仅一件' }, { value: 'MULTI_PIECE', label: '支持多件' }] },
       { key: 'actualDataSource', label: '实际数据来源', type: 'SELECT', defaultValue: ActualDataSource.BILL_EXCEL_IMPORT, options: [{ value: ActualDataSource.BILL_EXCEL_IMPORT, label: '供应商账单导入' }] },
     ],
   },

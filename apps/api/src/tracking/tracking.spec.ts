@@ -95,6 +95,17 @@ test('admin refresh uses an atomic cooldown condition', async () => {
   await assert.rejects(service.requestRefresh('order1'), /5 分钟/);
 });
 
+test('DPD multi-piece tracking keeps the supplier AWB and combined label number at shipment level', async () => {
+  const targets: any[] = [];
+  const db: any = {
+    order: { findUnique: async () => ({ id: 'order1', shipmentStatus: 'GENERATED', carrierTrackingNumber: 'AWB-1', supplierRouteSnapshot: { driverCode: 'DPD_RELAY_UK' }, service: { supplier: { driverCode: 'DPD_RELAY_UK' } }, boxes: [{ id: 'box1', carrierTrackingNumber: 'AWB-1' }, { id: 'box2', carrierTrackingNumber: 'AWB-1' }], labels: [{ boxId: null, trackingNumber: 'FORWARD-1' }] }) },
+    shipmentTracking: { upsert: async ({ create }: any) => { targets.push(create); return create; } },
+    $transaction: async (queries: Promise<unknown>[]) => Promise.all(queries),
+  };
+  await (new TrackingService(db, {} as any, {} as any, {} as any, {} as any) as any).ensureOrderTargets('order1');
+  assert.deepEqual(targets.map(target => [target.trackingNumber, target.boxId]), [['AWB-1', null], ['FORWARD-1', null]]);
+});
+
 test('customer tracking lookup is scoped by customer and an untracked order has an empty timeline', async () => {
   const prisma: any = { order: { findFirst: async ({ where }: any) => where.customerId === 'owner' ? { id: 'id1', orderNo: 'ORD-1', shipmentStatus: 'SUBMITTED', carrierTrackingNumber: null, boxes: [], trackingRecords: [] } : null }, shipmentTracking: { findMany: async () => [] } };
   const service = new TrackingService(prisma, {} as any, {} as any, {} as any, {} as any);

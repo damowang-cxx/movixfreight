@@ -50,7 +50,17 @@ test('DPD mapper sends the validated minimal UK domestic request', () => {
   assert.equal('ShipperContact' in payload, false);
   assert.equal(payload.ConsigneePin, 'SW1A 1AA');
   assert.equal(buildDpdShipment({ ...order, recipientAddressLine2: 'Floor 2' }, profile).ConsigneeAdd2, 'Floor 2');
-  assert.throws(() => buildDpdShipment({ ...order, boxes: [order.boxes[0], order.boxes[0]] }, profile), /一票一件/);
+  const secondBox = { ...order.boxes[0], weightKg: new Prisma.Decimal('2'), lengthCm: new Prisma.Decimal(30), items: [{ ...order.boxes[0].items[0], englishName: 'Clothes', quantity: 1, unitDeclaredValue: new Prisma.Decimal('7') }] };
+  const multi = buildDpdShipment({ ...order, boxes: [order.boxes[0], secondBox] }, profile);
+  assert.equal(multi.Pieces, '2');
+  assert.equal(multi.Weight, '3.500');
+  assert.equal(multi.ShipmentValue, '18.00');
+  assert.equal(multi.Content, 'Books, Clothes');
+  assert.deepEqual(multi.Dimensions, [
+    { ActualWeight: '1.500', Vol_WeightL: '20.000', Vol_WeightW: '15.000', Vol_WeightH: '10.000' },
+    { ActualWeight: '2.000', Vol_WeightL: '30.000', Vol_WeightW: '15.000', Vol_WeightH: '10.000' },
+  ]);
+  assert.throws(() => buildDpdShipment({ ...order, boxes: [] }, profile), /件数/);
   assert.throws(() => buildDpdShipment({ ...order, recipientName: 'A'.repeat(41) }, profile), /收件人名称/);
   assert.throws(() => normalizeRecipientAddress(['A'.repeat(61)], 'DPD_RELAY_UK'), /超过 30/);
 });

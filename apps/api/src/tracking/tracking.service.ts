@@ -116,8 +116,13 @@ export class TrackingService {
     const driver = (order.supplierRouteSnapshot as any)?.driverCode ?? order.service.supplier.driverCode;
     if (!['UPS_OFFICIAL', 'FEDEX_RELAY', 'DPD_RELAY_UK'].includes(driver)) return;
     const targets = new Map<string, string | null>();
-    for (const box of order.boxes) if (box.carrierTrackingNumber) targets.set(box.carrierTrackingNumber, box.id);
-    for (const label of order.labels) if (label.trackingNumber) targets.set(label.trackingNumber, label.boxId ?? targets.get(label.trackingNumber) ?? null);
+    if (driver === 'DPD_RELAY_UK') {
+      if (order.carrierTrackingNumber) targets.set(order.carrierTrackingNumber, null);
+      for (const label of order.labels) if (label.trackingNumber) targets.set(label.trackingNumber, label.boxId);
+    } else {
+      for (const box of order.boxes) if (box.carrierTrackingNumber) targets.set(box.carrierTrackingNumber, box.id);
+      for (const label of order.labels) if (label.trackingNumber) targets.set(label.trackingNumber, label.boxId ?? targets.get(label.trackingNumber) ?? null);
+    }
     if (!targets.size && order.carrierTrackingNumber) targets.set(order.carrierTrackingNumber, null);
     await this.prisma.$transaction(targets.size ? [...targets].map(([trackingNumber, boxId]) => this.prisma.shipmentTracking.upsert({ where: { orderId_trackingNumber: { orderId, trackingNumber } }, update: {}, create: { orderId, boxId, trackingNumber, driverCode: driver, nextSyncAt: new Date(), publicMessage: '面单已生成，等待承运商扫描' } })) : []);
   }

@@ -1,5 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { PDFDocument } from 'pdf-lib';
 import { PrismaService } from '../database/prisma.service';
 import { DpdRelayConfig, type DpdRelayProfile } from '../connectors/dpd-relay.config';
 import { DpdRelayConnector, DpdRequestError, DPD_PATHS } from '../connectors/dpd-relay.connector';
@@ -48,11 +49,12 @@ export class DpdShipmentService {
         if (dpdSuccess(printed.body) && String(dpdResponse(printed.body)?.AWBNo ?? '').trim() === awbNo) pdf = dpdLabelPdf(printed.body);
       }
       if (!pdf) throw new DpdRequestError('CREATE', true, created.status, 'MISSING_LABEL', '运单已生成但没有可用 DPD Label PDF，请通过 AWBNo 人工核查');
+      await this.assertMultiPieceLabel(pdf, order.boxes.length, created.status, 'CREATE');
       const forwardingNo = String(response?.ForwardingNo ?? '').trim();
       await this.prisma.$transaction(async tx => {
         await tx.order.update({ where: { id }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: awbNo } });
-        await tx.orderBox.update({ where: { id: order.boxes[0]!.id }, data: { carrierTrackingNumber: awbNo } });
-        await tx.shipmentLabel.create({ data: { orderId: id, boxId: order.boxes[0]!.id, trackingNumber: forwardingNo || awbNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
+        await tx.orderBox.updateMany({ where: { orderId: id }, data: { carrierTrackingNumber: awbNo } });
+        await tx.shipmentLabel.create({ data: { orderId: id, ...(order.boxes.length === 1 ? { boxId: order.boxes[0]!.id } : {}), trackingNumber: forwardingNo || awbNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
         await tx.connectorCallLog.create({ data: { orderId: id, driverCode: 'DPD_RELAY_UK', operation: 'CREATE_SHIPMENT', status: 'SUCCESS', httpStatus: created.status, requestPayload: this.auditRequest(order, payload, profile), responsePayload: this.auditResponse(created.body, profile) } });
       });
       return { orderId: id, labelCount: 1 };
@@ -74,12 +76,19 @@ export class DpdShipmentService {
     const response = dpdResponse(result.body);
     const pdf = dpdSuccess(result.body) ? dpdLabelPdf(result.body) : null;
     if (!pdf || String(response?.AWBNo ?? '').trim() !== order.carrierTrackingNumber) throw new DpdRequestError('PRINT', false, result.status, 'MISSING_LABEL', '渠道未返回与原运单号匹配的 DPD Label PDF');
+    await this.assertMultiPieceLabel(pdf, order.boxes.length, result.status, 'PRINT');
     const forwardingNo = String(response?.ForwardingNo ?? '').trim();
     const trackingNo = forwardingNo || order.carrierTrackingNumber;
     await this.prisma.$transaction(async tx => {
-      await tx.shipmentLabel.upsert({ where: { boxId: order.boxes[0]!.id }, update: { content: new Uint8Array(pdf), contentType: 'application/pdf', trackingNumber: trackingNo }, create: { orderId: id, boxId: order.boxes[0]!.id, trackingNumber: trackingNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
+      if (order.boxes.length === 1) {
+        await tx.shipmentLabel.upsert({ where: { boxId: order.boxes[0]!.id }, update: { content: new Uint8Array(pdf), contentType: 'application/pdf', trackingNumber: trackingNo }, create: { orderId: id, boxId: order.boxes[0]!.id, trackingNumber: trackingNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
+      } else {
+        const existing = await tx.shipmentLabel.findFirst({ where: { orderId: id, boxId: null }, select: { id: true } });
+        if (existing) await tx.shipmentLabel.update({ where: { id: existing.id }, data: { content: new Uint8Array(pdf), contentType: 'application/pdf', trackingNumber: trackingNo } });
+        else await tx.shipmentLabel.create({ data: { orderId: id, trackingNumber: trackingNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
+      }
       if (order.shipmentStatus === 'UNKNOWN') await tx.order.update({ where: { id }, data: { shipmentStatus: 'GENERATED' } });
-      await tx.orderBox.update({ where: { id: order.boxes[0]!.id }, data: { carrierTrackingNumber: order.carrierTrackingNumber } });
+      await tx.orderBox.updateMany({ where: { orderId: id }, data: { carrierTrackingNumber: order.carrierTrackingNumber } });
       await tx.shipmentDispatchJob.updateMany({ where: { orderId: id }, data: { status: 'COMPLETED', stage: 'READY', reasonCode: 'LABEL_READY', publicMessage: '面单已补打', completedAt: new Date() } });
       await tx.connectorCallLog.create({ data: { orderId: id, driverCode: 'DPD_RELAY_UK', operation: 'QUERY_SHIPMENT', status: 'SUCCESS', httpStatus: result.status, requestPayload: { path: DPD_PATHS.PRINT, AWBNo: order.carrierTrackingNumber }, responsePayload: this.auditResponse(result.body, profile) } });
     });
@@ -117,6 +126,12 @@ export class DpdShipmentService {
   }
   private auditRequest(order: { orderNo: string }, payload: ReturnType<typeof buildDpdShipment>, profile: DpdRelayProfile): Prisma.InputJsonValue {
     return { path: DPD_PATHS.CREATE, CustomerRefNo: order.orderNo, payload: this.auditJson(payload, profile) };
+  }
+  private async assertMultiPieceLabel(pdf: Buffer, pieces: number, httpStatus: number, operation: 'CREATE' | 'PRINT') {
+    if (pieces === 1) return;
+    let pages = 0;
+    try { pages = (await PDFDocument.load(pdf)).getPageCount(); } catch { /* 保持待核查，避免漏发某一件面单。 */ }
+    if (pages !== pieces) throw new DpdRequestError(operation, true, httpStatus, 'INCOMPLETE_MULTI_LABEL', `渠道返回 ${pages || '无法识别'} 页 DPD 面单，订单有 ${pieces} 件；已保留 AWBNo，请人工核查并补打`);
   }
   private safeResponseText(value: unknown, profile?: DpdRelayProfile, limit = 300) {
     let result = String(value ?? '');
