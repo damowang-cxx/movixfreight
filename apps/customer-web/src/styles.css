@@ -24,4 +24,5 @@ body { margin: 0; }
 .customer-import .ant-table-wrapper { overflow: hidden; border: 1px solid #e6edf2; border-radius: 10px; }
 .customer-recharge-preview { display: grid; max-height: 70vh; place-items: center; overflow: auto; background: #eef3f5; }
 .customer-recharge-preview img { max-width: 100%; height: auto; }
+.customer-order-batch-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding: 12px 14px; margin-bottom: 12px; border: 1px solid #d9e9e8; border-radius: 8px; background: #f7fbfa; }
 @media (max-width: 720px) { .customer-header { height: auto; min-height: 64px; gap: 12px; padding-top: 10px; padding-bottom: 10px; }.customer-header > .ant-space { flex-wrap: wrap; justify-content: flex-end; }.customer-import__actions { align-items: flex-start; flex-direction: column; } }

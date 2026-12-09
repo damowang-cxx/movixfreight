@@ -8,6 +8,7 @@ import { CustomerOrderImport } from './customer-order-import';
 import { CustomerRecharges } from './customer-recharges';
 import { useAppVersion } from './use-app-version';
 import { errorText, showDispatchError, showDispatchFailures, showOperationError } from './error-dialog';
+import { buildLabelArchive, type BatchLabelFailure } from './customer-order-batch';
 
 const API = import.meta.env.VITE_API_BASE ?? '/api';
 const assistNonce = new URLSearchParams(window.location.search).get('admin_assist');
@@ -35,7 +36,8 @@ function feeStatusLabel(value: unknown) { const code = String(value ?? ''); retu
 function dispatchStatusLabel(value: unknown) { const code = String(value ?? ''); return dispatchStatusLabels[code] ?? (code || '—'); }
 function isPendingDispatch(order: any) { return !['READY', 'FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED', 'CANCELLED'].includes(String(order.dispatch?.status ?? 'PENDING')); }
 function labelPdfFilename(label: any) { return `label-${String(label.trackingNumber ?? label.id ?? 'label').replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`; }
-function downloadPdf(blob: Blob, filename: string) { const url = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1_000); }
+function downloadFile(blob: Blob, filename: string) { const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 60_000); }
+function downloadPdf(blob: Blob, filename: string) { downloadFile(new Blob([blob], { type: 'application/pdf' }), filename); }
 
 function CustomerApp() {
   const [token, setToken] = useState(() => assistMode ? sessionStorage.getItem(ASSIST_TOKEN_KEY) ?? '' : localStorage.getItem('movix.customer.token') ?? '');
@@ -357,19 +359,96 @@ function CustomerOrderDetail({ order }: { order: any }) {
 function Portal({ account, notifications, orders, request, refresh }: any) {
   const [tracking, setTracking] = useState<any>(null); const [trackingLoading, setTrackingLoading] = useState(false);
   const [orderDetail, setOrderDetail] = useState<any>(null); const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
+  const [orderPage, setOrderPage] = useState(1);
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
+  const [copyOrders, setCopyOrders] = useState<any[] | null>(null);
+  const [exportOrders, setExportOrders] = useState<any[] | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportResult, setExportResult] = useState<{ exportedCount: number; missingOrders: string[]; failures: BatchLabelFailure[] } | null>(null);
   const openOrderDetail = async (order: any) => { setDetailLoadingId(order.id); try { setOrderDetail(await (await request(`/customer/v1/orders/${order.id}`)).json()); } catch (error) { showOperationError(error, `订单 ${order.orderNo} · 详情加载失败`); } finally { setDetailLoadingId(null); } };
   const openTracking = async (order: any) => { setTrackingLoading(true); try { setTracking(await (await request(`/customer/v1/orders/${order.id}/tracking`)).json()); } catch (error) { showOperationError(error, `订单 ${order.orderNo} · 轨迹加载失败`); } finally { setTrackingLoading(false); } };
   const wallet = (currency: string) => account.wallets?.find((item: any) => item.currency === currency);
   const frozen = account.status === 'FROZEN';
   const unread = notifications.filter((item: any) => !item.readAt);
   const print = async (order: any, label: any) => { try { downloadPdf(await (await request(`/customer/v1/orders/${order.id}/labels/${label.id}/download`)).blob(), labelPdfFilename(label)); } catch (error) { showOperationError(error, `订单 ${order.orderNo} · 面单下载失败`); } };
+  const currentOrderPage = Math.min(orderPage, Math.max(1, Math.ceil(orders.length / 8)));
+  const pageOrders = orders.slice((currentOrderPage - 1) * 8, currentOrderPage * 8);
+  const selectedOrders = pageOrders.filter((order: any) => selectedOrderIds.includes(order.id));
+  const copyValues = async (values: string[], label: string) => {
+    if (!values.length) { message.warning(`所选订单没有可复制的${label}`); return; }
+    try { await navigator.clipboard.writeText(values.join(' ')); message.success(`已复制 ${values.length} 个${label}`); }
+    catch (error) { showOperationError(error, `${label}复制失败`); }
+  };
+  const openExport = () => { setExportResult(null); setExportProgress(0); setExportOrders([...selectedOrders]); };
+  const exportTotal = exportOrders?.reduce((count, order) => count + (order.labels?.length ?? 0), 0) ?? 0;
+  const exportLabels = async () => {
+    if (!exportOrders?.length || exportBusy) return;
+    setExportBusy(true); setExportProgress(0);
+    try {
+      const result = await buildLabelArchive(exportOrders, async (order, label) => {
+        try {
+          const response: Response = await request(`/customer/v1/orders/${order.id}/labels/${label.id}/download`);
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          if (!bytes.length) throw new Error('面单文件为空');
+          const isPdf = response.headers.get('Content-Type')?.toLowerCase().includes('pdf') || String.fromCharCode(...bytes.slice(0, 4)) === '%PDF';
+          return { bytes, extension: isPdf ? 'pdf' as const : 'bin' as const };
+        } finally { setExportProgress((count) => count + 1); }
+      });
+      if (result.archive) downloadFile(new Blob([new Uint8Array(result.archive)], { type: 'application/zip' }), `movix-labels-${new Date().toISOString().slice(0, 10)}.zip`);
+      setExportResult({ exportedCount: result.exportedCount, missingOrders: result.missingOrders, failures: result.failures });
+    } catch (error) { showOperationError(error, '批量导出面单失败'); }
+    finally { setExportBusy(false); }
+  };
   const markRead = async (notificationId: string) => { try { await request(`/customer/v1/notifications/${notificationId}/read`, { method: 'POST' }); await refresh(); } catch (error) { showOperationError(error); } };
   return <><section className="customer-hero"><div><span className="customer-eyebrow">ACCOUNT DESK / {account.customerNo}</span><Typography.Title>你好，{account.contactName || account.username}。</Typography.Title><Typography.Paragraph>{frozen ? '账户当前已冻结。你可以查看余额、资金流水和已有订单；如需恢复下单，请联系管理员。' : '账户余额、订单进度与面单文件集中在这里处理。'}</Typography.Paragraph></div><div className={`customer-status ${frozen ? 'customer-status--hold' : ''}`}><b>{frozen ? 'HOLD' : 'ACTIVE'}</b><span>{frozen ? '可查看已有订单与资金记录' : '可使用已启用服务下单'}</span></div></section>
     {unread.length > 0 && <Alert className="customer-alert" type="warning" showIcon message={`你有 ${unread.length} 条未读账户提醒`} description="请查看下方站内消息，并按提示联系管理员处理余额问题。" />}
     <Row gutter={18}><Col xs={24} md={12}><Card className="customer-wallet customer-wallet--eur" title="EUR 账户余额" extra={<Tag color="blue">EUR</Tag>}><Statistic value={Number(wallet('EUR')?.balance ?? 0)} precision={2} prefix="€" /><Typography.Text type="secondary">最近更新：{wallet('EUR')?.updatedAt ? new Date(wallet('EUR').updatedAt).toLocaleString() : '—'}</Typography.Text></Card></Col><Col xs={24} md={12}><Card className="customer-wallet customer-wallet--gbp" title="GBP 账户余额" extra={<Tag color="purple">GBP</Tag>}><Statistic value={Number(wallet('GBP')?.balance ?? 0)} precision={2} prefix="£" /><Typography.Text type="secondary">最近更新：{wallet('GBP')?.updatedAt ? new Date(wallet('GBP').updatedAt).toLocaleString() : '—'}</Typography.Text></Card></Col></Row>
     <Row gutter={18} className="customer-section"><Col xs={24} lg={14}><Card title={<Space><BellOutlined />账户提醒</Space>} extra={<Tag>{notifications.length} 条</Tag>}>{notifications.length ? <List dataSource={notifications} locale={{ emptyText: '暂无提醒' }} renderItem={(item: any) => <List.Item actions={!item.readAt ? [<Button key="read" type="link" onClick={() => void markRead(item.id)}>标为已读</Button>] : undefined}><List.Item.Meta title={<Space>{item.title}<Tag color={item.readAt ? 'default' : 'orange'}>{item.readAt ? '已读' : '未读'}</Tag></Space>} description={<>{item.content}<br /><Typography.Text type="secondary">{new Date(item.createdAt).toLocaleString()}</Typography.Text></>} /></List.Item>} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户提醒" />}</Card></Col><Col xs={24} lg={10}><Card title={<Space><WalletOutlined />近期资金流水</Space>}><Table size="small" rowKey="id" pagination={false} dataSource={(account.wallets ?? []).flatMap((item: any) => item.ledgers?.map((ledger: any) => ({ ...ledger, currency: item.currency })) ?? []).sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 8)} columns={[{ title: '币种', dataIndex: 'currency' }, { title: '金额', dataIndex: 'amount' }, { title: '类型', dataIndex: 'type', render: (value: string) => walletLedgerLabels[value] ?? value ?? '—' }, { title: '时间', dataIndex: 'createdAt', render: (value) => new Date(value).toLocaleDateString() }]} /></Card></Col></Row>
     <CustomerRecharges request={request} />
-    <Card className="customer-section" title={<Space><FileTextOutlined />近期订单</Space>}><Table rowKey="id" dataSource={orders} pagination={{ pageSize: 8 }} locale={{ emptyText: '暂无订单' }} scroll={{ x: 1480 }} columns={[{ title: '订单号 / 运单号', render: (_, order: any) => order.carrierTrackingNumber ?? order.orderNo }, { title: '服务', render: (_, order: any) => order.service?.name }, { title: '目的国家', dataIndex: 'recipientCountryCode' }, { title: '预扣', render: (_, order: any) => `${order.currency} ${order.prechargedAmount}` }, { title: '订单状态', dataIndex: 'shipmentStatus', render: (value) => <Tag>{shipmentStatusLabel(value)}</Tag> }, { title: '面单生成状态', render: (_, order: any) => <Tag color={order.dispatch?.status === 'READY' ? 'green' : ['FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED'].includes(order.dispatch?.status) ? 'red' : 'processing'}>{dispatchStatusLabel(order.dispatch?.status)}</Tag> }, { title: '轨迹状态', render: (_, order: any) => <Space direction="vertical" size={0}><Tag>{trackingStatusLabel(order.shipmentStatus === 'CANCELLED' ? 'CANCELLED' : order.tracking?.status)}</Tag><Typography.Text type="secondary" style={{ fontSize: 11 }}>{order.tracking?.lastSyncedAt ? new Date(order.tracking.lastSyncedAt).toLocaleString() : '尚未同步'}</Typography.Text></Space> }, { title: '生成说明', width: 260, render: (_, order: any) => ['FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED'].includes(order.dispatch?.status) ? <Space direction="vertical" size={0}><span>{order.dispatch?.message ?? '面单未生成'}</span><Button size="small" type="link" onClick={(event) => { event.stopPropagation(); showDispatchError(order); }}>查看原因</Button></Space> : order.dispatch?.message ?? '订单已受理，等待面单生成' }, { title: '费用状态', dataIndex: 'feeStatus', render: (value) => <Tag>{feeStatusLabel(value)}</Tag> }, { title: '面单', render: (_, order: any) => order.labels?.length ? order.labels.map((label: any) => <Button key={label.id} type="link" onClick={() => void print(order, label)}>下载 PDF · {label.box?.boxNo ?? label.trackingNumber}</Button>) : '—' }, { title: '操作', render: (_, order: any) => <Space><Button type="link" loading={detailLoadingId === order.id} onClick={() => void openOrderDetail(order)}>查看详情</Button><Button type="link" loading={trackingLoading} onClick={() => void openTracking(order)}>查看轨迹</Button></Space> }]} /></Card>
+    <Card className="customer-section" title={<Space><FileTextOutlined />近期订单</Space>}>
+      <div className="customer-order-batch-bar">
+        <Space wrap size={10}>
+          <Typography.Text>本页已选 <b>{selectedOrders.length}</b> 票</Typography.Text>
+          <Button disabled={!selectedOrders.length || exportBusy} onClick={() => setCopyOrders([...selectedOrders])}>复制</Button>
+          <Button disabled={!selectedOrders.length || exportBusy} onClick={openExport}>导出面单</Button>
+          {selectedOrders.length > 0 && <Button type="link" onClick={() => setSelectedOrderIds([])}>清空选择</Button>}
+        </Space>
+        <Typography.Text type="secondary">表头勾选框选择当前页</Typography.Text>
+      </div>
+      <Table rowKey="id" dataSource={orders} rowSelection={{ selectedRowKeys: selectedOrders.map((order: any) => order.id), onChange: (keys) => setSelectedOrderIds(keys.map(String)), columnWidth: 42 }} pagination={{ current: currentOrderPage, pageSize: 8, onChange: (nextPage) => { setOrderPage(nextPage); setSelectedOrderIds([]); } }} locale={{ emptyText: '暂无订单' }} scroll={{ x: 1580 }} columns={[
+        { title: '运单号', dataIndex: 'orderNo', width: 185 },
+        { title: '转单号', dataIndex: 'carrierTrackingNumber', width: 145, render: (value: string | null) => value || '—' },
+        { title: '服务', render: (_, order: any) => order.service?.name },
+        { title: '目的国家', dataIndex: 'recipientCountryCode' },
+        { title: '预扣', render: (_, order: any) => `${order.currency} ${order.prechargedAmount}` },
+        { title: '订单状态', dataIndex: 'shipmentStatus', render: (value) => <Tag>{shipmentStatusLabel(value)}</Tag> },
+        { title: '面单生成状态', render: (_, order: any) => <Tag color={order.dispatch?.status === 'READY' ? 'green' : ['FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED'].includes(order.dispatch?.status) ? 'red' : 'processing'}>{dispatchStatusLabel(order.dispatch?.status)}</Tag> },
+        { title: '轨迹状态', render: (_, order: any) => <Space direction="vertical" size={0}><Tag>{trackingStatusLabel(order.shipmentStatus === 'CANCELLED' ? 'CANCELLED' : order.tracking?.status)}</Tag><Typography.Text type="secondary" style={{ fontSize: 11 }}>{order.tracking?.lastSyncedAt ? new Date(order.tracking.lastSyncedAt).toLocaleString() : '尚未同步'}</Typography.Text></Space> },
+        { title: '生成说明', width: 260, render: (_, order: any) => ['FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED'].includes(order.dispatch?.status) ? <Space direction="vertical" size={0}><span>{order.dispatch?.message ?? '面单未生成'}</span><Button size="small" type="link" onClick={(event) => { event.stopPropagation(); showDispatchError(order); }}>查看原因</Button></Space> : order.dispatch?.message ?? '订单已受理，等待面单生成' },
+        { title: '费用状态', dataIndex: 'feeStatus', render: (value) => <Tag>{feeStatusLabel(value)}</Tag> },
+        { title: '面单', render: (_, order: any) => order.labels?.length ? order.labels.map((label: any) => <Button key={label.id} type="link" onClick={() => void print(order, label)}>下载 PDF · {label.box?.boxNo ?? label.trackingNumber}</Button>) : '—' },
+        { title: '操作', render: (_, order: any) => <Space><Button type="link" loading={detailLoadingId === order.id} onClick={() => void openOrderDetail(order)}>查看详情</Button><Button type="link" loading={trackingLoading} onClick={() => void openTracking(order)}>查看轨迹</Button></Space> },
+      ]} />
+    </Card>
+    <Modal open={Boolean(copyOrders)} title={`复制所选运单 · ${copyOrders?.length ?? 0} 票`} footer={<Button onClick={() => setCopyOrders(null)}>关闭</Button>} onCancel={() => setCopyOrders(null)}>
+      <Typography.Paragraph type="secondary">号码之间用空格分隔。</Typography.Paragraph>
+      <Space direction="vertical" style={{ width: '100%' }}>
+        <Button block onClick={() => void copyValues((copyOrders ?? []).map((order) => order.orderNo).filter(Boolean), '运单号')}>复制运单号</Button>
+        <Button block disabled={!copyOrders?.some((order) => order.carrierTrackingNumber)} onClick={() => void copyValues((copyOrders ?? []).map((order) => order.carrierTrackingNumber).filter(Boolean), '转单号')}>复制转单号</Button>
+        {!!copyOrders?.some((order) => !order.carrierTrackingNumber) && <Typography.Text type="secondary">暂无转单号的订单会在复制转单号时跳过。</Typography.Text>}
+      </Space>
+    </Modal>
+    <Modal open={Boolean(exportOrders)} title={`批量导出面单 · ${exportOrders?.length ?? 0} 票`} closable={!exportBusy} maskClosable={!exportBusy} keyboard={!exportBusy} onCancel={() => { if (!exportBusy) setExportOrders(null); }} footer={<Space><Button disabled={exportBusy} onClick={() => setExportOrders(null)}>关闭</Button>{!exportResult && <Button type="primary" loading={exportBusy} disabled={!exportTotal} onClick={() => void exportLabels()}>导出 ZIP</Button>}</Space>}>
+      <Typography.Paragraph>所选订单共有 {exportTotal} 张可用面单。每票订单的各箱面单会分别存入 ZIP 文件。</Typography.Paragraph>
+      {exportBusy && <Typography.Text type="secondary">正在下载 {exportProgress} / {exportTotal} 张面单…</Typography.Text>}
+      {!exportBusy && !exportResult && !exportTotal && <Alert type="warning" showIcon message="所选订单尚无可导出的面单" />}
+      {exportResult && <Space direction="vertical" style={{ width: '100%' }}>
+        <Alert type={exportResult.failures.length || exportResult.missingOrders.length ? 'warning' : 'success'} showIcon message={exportResult.exportedCount ? `已导出 ${exportResult.exportedCount} 张面单` : '没有成功导出的面单'} description={exportResult.exportedCount ? 'ZIP 文件已开始下载。' : '请查看下面的失败或缺失情况。'} />
+        {exportResult.missingOrders.length > 0 && <Typography.Text>尚无面单：{exportResult.missingOrders.join('、')}</Typography.Text>}
+        {exportResult.failures.map((item, index) => <Typography.Text key={`${item.orderNo}-${item.labelName}-${index}`} type="danger">{item.orderNo} · {item.labelName}：{item.reason}</Typography.Text>)}
+      </Space>}
+    </Modal>
     <Modal open={Boolean(orderDetail)} onCancel={() => setOrderDetail(null)} footer={<Button onClick={() => setOrderDetail(null)}>关闭</Button>} title={`提单详情 · ${orderDetail?.orderNo ?? ''}`} width={980}>
       {orderDetail && <CustomerOrderDetail order={orderDetail} />}
     </Modal>
