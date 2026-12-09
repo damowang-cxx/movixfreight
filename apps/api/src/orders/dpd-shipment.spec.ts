@@ -15,14 +15,15 @@ function harness(withPdf: boolean) {
   const db: any = {
     order: { findUnique: async () => order, updateMany: async ({ where, data }: any) => { if (order.shipmentStatus !== where.shipmentStatus) return { count: 0 }; Object.assign(order, data); return { count: 1 }; }, update: async ({ data }: any) => Object.assign(order, data) },
     orderBox: { update: async ({ data }: any) => Object.assign(order.boxes[0], data) },
-    shipmentLabel: { create: async ({ data }: any) => labels.push(data) },
+    shipmentLabel: { create: async ({ data }: any) => labels.push(data), upsert: async ({ update, create }: any) => labels.length ? Object.assign(labels[0], update) : labels.push(create) },
     cancellationRefundCase: { upsert: async ({ create }: any) => refunds.push(create) },
     shipmentDispatchJob: { updateMany: async () => ({ count: 1 }) },
     connectorCallLog: { create: async ({ data }: any) => audits.push(data) },
     $transaction: async (callback: any) => callback(db),
   };
-  const pdf = Buffer.from('%PDF-1.4\n').toString('base64');
-  const connector: any = { create: async () => { createCalls++; return { status: 200, body: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-1', RefNo: 'ORD-1', Pdfdownload: withPdf ? pdf : '' } }; }, print: async () => ({ status: 200, body: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-1', Pdfdownload: '' } }), cancel: async () => ({ status: 200, body: { Response: { Message: 'Success', StatusCode: '0' } } }) };
+  const ajPdf = Buffer.from('%PDF-1.4\nAJ WAYBILL').toString('base64');
+  const dpdPdf = Buffer.from('%PDF-1.4\nDPD LABEL').toString('base64');
+  const connector: any = { create: async () => { createCalls++; return { status: 200, body: { Response: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-1', RefNo: 'ORD-1', ForwardingNo: 'FORWARD-1', Pdfdownload: ajPdf, Label: withPdf ? dpdPdf : '' } } }; }, print: async () => ({ status: 200, body: { Response: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-1', Pdfdownload: ajPdf, Label: '' } } }), cancel: async () => ({ status: 200, body: { Response: { Message: 'Success', StatusCode: '0' } } }) };
   const refundService: any = { assertRefundable: () => undefined, complete: async () => { refunds.push({ orderId: order.id, createdById: 'operator1' }); order.shipmentStatus = 'CANCELLED'; order.feeStatus = 'REFUNDED'; } };
   return { service: new DpdShipmentService(db, config, connector, refundService), connector, order, audits, labels, refunds, getCreateCalls: () => createCalls };
 }
@@ -32,24 +33,39 @@ test('DPD creation stores one PDF and logs neither credentials nor label bytes',
   assert.equal((await h.service.create('order1')).labelCount, 1);
   assert.equal(h.order.shipmentStatus, 'GENERATED');
   assert.equal(h.order.carrierTrackingNumber, 'AWB-1');
-  assert.equal(Buffer.from(h.labels[0].content).subarray(0, 4).toString(), '%PDF');
+  assert.equal(h.labels[0].trackingNumber, 'FORWARD-1');
+  assert.equal(Buffer.from(h.labels[0].content).toString(), '%PDF-1.4\nDPD LABEL');
   assert.equal(JSON.stringify(h.audits).includes('SECRET'), false);
   assert.equal(JSON.stringify(h.audits).includes('JVBER'), false);
   assert.equal(h.audits[0].requestPayload.payload.Password, '[已脱敏]');
   assert.equal(h.audits[0].requestPayload.payload.ConsigneeName, 'Recipient');
   assert.equal(h.audits[0].requestPayload.payload.ProductCode, 'NDOC');
-  assert.equal(h.audits[0].responsePayload.Pdfdownload, '[已省略附件内容]');
+  assert.equal(h.audits[0].responsePayload.Response.Pdfdownload, '[已省略附件内容]');
+  assert.equal(h.audits[0].responsePayload.Response.Label, '[已省略附件内容]');
   await assert.rejects(h.service.create('order1'), /不能重复建单/);
   assert.equal(h.getCreateCalls(), 1);
 });
 
 test('DPD success without a usable label retains AWB for reprint and blocks duplicate creation', async () => {
   const h = harness(false);
-  await assert.rejects(h.service.create('order1'), /没有可用 PDF/);
+  await assert.rejects(h.service.create('order1'), /没有可用 DPD Label PDF/);
   assert.equal(h.order.shipmentStatus, 'UNKNOWN');
   assert.equal(h.order.carrierTrackingNumber, 'AWB-1');
   await assert.rejects(h.service.create('order1'), /不能重复建单/);
   assert.equal(h.getCreateCalls(), 1);
+});
+
+test('DPD reprint replaces the label with Response.Label while querying by supplier AWB', async () => {
+  const h = harness(true);
+  await h.service.create('order1');
+  const label = Buffer.from('%PDF-1.4\nDPD REPRINT').toString('base64');
+  h.connector.print = async (_profile: unknown, awbNo: string) => {
+    assert.equal(awbNo, 'AWB-1');
+    return { status: 200, body: { Response: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-1', ForwardingNo: 'FORWARD-1', Pdfdownload: Buffer.from('%PDF-1.4\nAJ').toString('base64'), Label: label } } };
+  };
+  await h.service.reprint('order1');
+  assert.equal(Buffer.from(h.labels[0].content).toString(), '%PDF-1.4\nDPD REPRINT');
+  assert.equal(h.labels[0].trackingNumber, 'FORWARD-1');
 });
 
 test('DPD unexpected HTTP 200 response is held for manual review with a redacted diagnostic summary', async () => {

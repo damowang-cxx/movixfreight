@@ -1,5 +1,7 @@
 # FedEx 中转站接入
 
+> **2026-12-09 补充**：本页以下“查单和轨迹仍未实现”为 2026-09-01 的历史状态。当前已实现 Track 轮询；[Ship-API Direct 的 FedEx 接入指南](https://ship-api.com/direct/fedex) 确认其使用 FedEx 原生路径加中转站授权头。生产实单及本地 Sandbox Track 均返回 HTTP 403，联调结果见[轨迹同步与上线说明](./14-shipment-tracking.md#2026-12-09-fedex-track-联调结果)。
+
 > **实现状态（2026-09-01）**：OAuth、Rate、Validate、Create、Cancel 的后端封装、订单载荷映射、调用审计、面单保存和客户授权下载均已实现。管理员可从单票订单详情显式发起取消；查单和轨迹仍未实现。凭据仅存在于被忽略的本地配置文件，本文不记录任何真实凭据。
 
 > 状态：联调准备中  

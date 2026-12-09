@@ -1,4 +1,5 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
 import { FedexRelayConfig } from '../connectors/fedex-relay.config';
@@ -20,6 +21,26 @@ const summaryStatus = (statuses: string[]): string => {
   for (const status of ['EXCEPTION', 'RETURNING', 'RETURNED', 'OUT_FOR_DELIVERY', 'IN_TRANSIT', 'UNKNOWN', 'LABEL_CREATED']) if (statuses.includes(status)) return status;
   return 'UNKNOWN';
 };
+
+function fedexTrackFailure(error: unknown): { status: number; details: unknown } | null {
+  if (!(error instanceof HttpException)) return null;
+  const response = error.getResponse();
+  if (!response || typeof response !== 'object') return null;
+  const payload = response as { status?: unknown; errors?: unknown };
+  const status = Number(payload.status);
+  if (!Number.isInteger(status) || status < 400 || status > 599) return null;
+  const scrub = (value: unknown, depth = 0): unknown => {
+    if (depth > 3) return null;
+    if (typeof value === 'string') return value.replace(/https?:\/\/\S+/gi, '[URL]').replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[EMAIL]').replace(/\b\d{6,}\b/g, '[NUMBER]').slice(0, 250);
+    if (Array.isArray(value)) return value.slice(0, 5).map(item => scrub(item, depth + 1));
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      return Object.fromEntries(['code', 'message', 'description', 'parameter', 'field'].filter(key => key in record).map(key => [key, scrub(record[key], depth + 1)]));
+    }
+    return null;
+  };
+  return { status, details: scrub(payload.errors) };
+}
 
 @Injectable()
 export class TrackingService {
@@ -154,9 +175,10 @@ export class TrackingService {
       });
     } catch (error) {
       const count = row.failureCount + 1; const delay = Math.min(24 * 60, 15 * 2 ** Math.min(count, 6));
-      const technicalError = error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '[URL]').slice(0, 500) : '未知轨迹查询错误';
+      const upstream = row.driverCode === 'FEDEX_RELAY' ? fedexTrackFailure(error) : null;
+      const technicalError = upstream ? `FedEx 查件 HTTP ${upstream.status}${upstream.details ? `：${JSON.stringify(upstream.details)}` : ''}`.slice(0, 500) : error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '[URL]').slice(0, 500) : '未知轨迹查询错误';
       await this.prisma.shipmentTracking.update({ where: { id }, data: { syncStatus: 'ERROR', publicMessage: '轨迹暂时无法更新，已保留上次结果，系统稍后重试', technicalError, failureCount: count, claimedAt: null, nextSyncAt: new Date(Date.now() + delay * 60_000) } });
-      await this.prisma.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'FAILED', httpStatus: error instanceof UpsRequestError || error instanceof DpdRequestError ? error.upstreamStatus : null, requestPayload: { trackingNumber: row.trackingNumber }, errorMessage: technicalError } });
+      await this.prisma.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'FAILED', httpStatus: upstream?.status ?? (error instanceof UpsRequestError || error instanceof DpdRequestError ? error.upstreamStatus : null), requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: upstream ? { upstreamErrors: upstream.details as Prisma.InputJsonValue } : undefined, errorMessage: technicalError } });
     }
   }
 }

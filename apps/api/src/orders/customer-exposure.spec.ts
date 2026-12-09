@@ -64,6 +64,14 @@ test('客户订单列表和详情不返回成本快照或供应商调用日志',
   assert.equal(detail.boxes[0].items[0].itemWeightKg, '0.500');
   order.supplierActualWeightKg = '15.700';
   assert.equal((await orders.getForCustomer('customer1', 'order1')).supplierActualWeightKg, '15.700');
+  order.service.supplier.driverCode = 'DPD_RELAY_UK';
+  order.carrierTrackingNumber = 'AWB-1';
+  order.labels[0].trackingNumber = 'FORWARD-1';
+  order.boxes[0].carrierTrackingNumber = 'AWB-1';
+  assert.equal((await orders.listForCustomer('customer1'))[0].carrierTrackingNumber, 'FORWARD-1');
+  const dpdDetail = await orders.getForCustomer('customer1', 'order1');
+  assert.equal(dpdDetail.carrierTrackingNumber, 'FORWARD-1');
+  assert.equal(dpdDetail.boxes[0].carrierTrackingNumber, 'FORWARD-1');
 });
 
 test('客户创建订单响应不返回 ORM 内部字段', async () => {

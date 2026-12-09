@@ -6,7 +6,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, 
 import { resolve } from 'path';
 import { DpdRelayConfig, type DpdRelayProfile } from '../src/connectors/dpd-relay.config';
 import { DpdRelayConnector, DpdRequestError, DPD_PATHS } from '../src/connectors/dpd-relay.connector';
-import { buildDpdShipment, dpdPdf, dpdRejection, dpdSuccess } from '../src/connectors/dpd-relay.mapper';
+import { buildDpdShipment, dpdLabelPdf, dpdRejection, dpdSuccess } from '../src/connectors/dpd-relay.mapper';
 
 const repoRoot = resolve(__dirname, '../../..');
 // 只需要修改这里，然后执行 pnpm dpd:test。账号密码从 config/connectors.local.json 读取。
@@ -83,12 +83,7 @@ function loadOrder(file: string, reference: string, productCode: string) {
 }
 
 function pdfFrom(body: any): Buffer | null {
-  for (const candidate of [body, body?.Response, { Pdfdownload: body?.Label }, { Pdfdownload: body?.Response?.Label },
-    { Pdfdownload: body?.PdfLabel }, { Pdfdownload: body?.Response?.PdfLabel }]) {
-    const pdf = dpdPdf(candidate);
-    if (pdf) return pdf;
-  }
-  return null;
+  return dpdLabelPdf(body);
 }
 
 function value(body: any, key: string): string {

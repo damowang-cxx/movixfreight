@@ -8,7 +8,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 test('DPD direct test script sends one request, saves a PDF, and redacts secrets', async () => {
-  const pdf = Buffer.from('%PDF-1.4\nMock label\n');
+  const pdf = Buffer.from('%PDF-1.4\nDPD label\n');
+  const ajPdf = Buffer.from('%PDF-1.4\nAJ waybill\n');
   let request: any;
   let requestCount = 0;
   const server = createServer(async (req, res) => {
@@ -17,7 +18,7 @@ test('DPD direct test script sends one request, saves a PDF, and redacts secrets
     request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     requestCount += 1;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-TEST-1', Pdfdownload: pdf.toString('base64') }));
+    res.end(JSON.stringify({ Response: { ResponseCode: 'RT01', Status: 'Success', ErrorCode: '0', AWBNo: 'AWB-TEST-1', ForwardingNo: 'DPD-TRACK-1', Pdfdownload: ajPdf.toString('base64'), Label: pdf.toString('base64') } }));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -46,7 +47,8 @@ test('DPD direct test script sends one request, saves a PDF, and redacts secrets
     const result = await run();
     assert.equal(result.status, 'SUCCESS_WITH_PDF');
     assert.equal(result.awbNo, 'AWB-TEST-1');
-    assert.equal(readFileSync(result.labelFile).subarray(0, 4).toString(), '%PDF');
+    assert.equal(result.forwardingNo, 'DPD-TRACK-1');
+    assert.equal(readFileSync(result.labelFile).toString(), pdf.toString());
     assert.equal(request.VendorName, 'DPD');
     assert.ok(request.CustomerRefNo.startsWith('DPDTEST-'));
     for (const optional of ['Dimensions', 'Performa', 'CODAmount', 'RequiredLable', 'RequiredPerforma', 'ShipperContact']) assert.equal(optional in request, false, optional);

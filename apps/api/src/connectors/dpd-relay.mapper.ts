@@ -24,27 +24,27 @@ export function buildDpdShipment(order: DpdOrder, p: DpdRelayProfile) {
   const address1 = required(order.recipientAddressLine1, '收件地址第一行', 30);
   const address2 = order.recipientAddressLine2 ? required(order.recipientAddressLine2, '收件地址第二行', 30) : '';
   if (order.recipientAddressLine3) throw new BadRequestException('DPD 收件地址最多两行');
+  const shipperTel = required(p.shipper.telephone, '发件电话', 20).replace(/\D/g, '');
+  const shipperMobile = (p.shipper.mobile || p.shipper.telephone).replace(/\D/g, '');
   return {
     UserID: p.userId, Password: p.password, CustomerCode: p.customerCode,
-    CustomerRefNo: required(order.orderNo, '客户参考号', 30), OriginName: required(p.shipper.name, 'OriginName 发件公司名', 30), DestinationName: required(order.recipientName, 'DestinationName 收件人姓名', 30),
-    ShipperName: required(p.shipper.name, '发件人名称', 40), ShipperContact: p.shipper.contact,
-    ShipperAdd1: p.shipper.address1, ShipperAdd2: p.shipper.address2 ?? '', ShipperCity: p.shipper.city,
-    ShipperState: p.shipper.state ?? '', ShipperPin: p.shipper.postcode, ShipperTelno: p.shipper.telephone,
-    ShipperMobile: p.shipper.mobile ?? '', ShipperEmail: p.shipper.email ?? '',
+    CustomerRefNo: required(order.orderNo, '客户参考号', 30), OriginName: required(p.shipper.name, 'OriginName 发件公司名', 30), DestinationName: 'UNITED KINGDOM',
+    ShipperName: required(p.shipper.name, '发件人名称', 40),
+    ShipperAdd1: required(p.shipper.address1, '发件地址第一行', 30), ShipperCity: required(p.shipper.city, '发件城市', 30),
+    ShipperPin: required(p.shipper.postcode, '发件邮编', 10), ShipperTelno: shipperTel,
+    ShipperMobile: shipperMobile,
     ConsigneeName: required(order.recipientName, '收件人名称', 40), ConsigneeContact: required(order.recipientName, '收件联系人', 40),
-    ConsigneeAdd1: address1, ConsigneeAdd2: address2, ConsigneeCity: required(order.recipientCity, '收件城市', 30),
-    ConsigneeState: order.recipientState ?? '', ConsigneePin: required(order.recipientPostcode, '收件邮编', 10),
+    ConsigneeAdd1: address1, ...(address2 ? { ConsigneeAdd2: address2 } : {}), ConsigneeCity: required(order.recipientCity, '收件城市', 30),
+    ConsigneePin: required(order.recipientPostcode, '收件邮编', 10),
     ConsigneeTelno: recipientPhone, ConsigneeMobile: recipientPhone,
     VendorName: p.vendorName, ServiceName: p.serviceName, ProductCode: productCode,
     Dox_Spx: 'SPX', Pieces: '1', Weight: box.weightKg.toFixed(3), Content: content,
-    Currency: currencies[0], ShipmentValue: value.toFixed(2), CODAmount: '0.00',
-    RequiredLable: 'Y', RequiredPerforma: 'N',
-    Dimensions: [{ ActualWeight: box.weightKg.toFixed(3), Vol_WeightL: box.lengthCm.toFixed(3), Vol_WeightW: box.widthCm.toFixed(3), Vol_WeightH: box.heightCm.toFixed(3) }],
-    Performa: items.map(item => ({ BoxNo: 'Box-1', Description: required(item.englishName, '商品英文名', 50), HSNCode: item.harmonizedCode ?? '', Quantity: String(item.quantity), Unit: 'PCS', Rate: item.unitDeclaredValue!.toFixed(2), Amount: new Prisma.Decimal(item.unitDeclaredValue!).mul(item.quantity!).toFixed(2), Weight: item.itemWeightKg?.toFixed(3) ?? '' })),
+    Currency: currencies[0], ShipmentValue: value.toFixed(2),
   };
 }
 
-export function dpdSuccess(body: any) { return body?.ResponseCode === 'RT01' && String(body?.ErrorCode) === '0' && String(body?.Status).toLowerCase() === 'success'; }
+export function dpdResponse(body: any) { return body?.Response && typeof body.Response === 'object' ? body.Response : body; }
+export function dpdSuccess(body: any) { const response = dpdResponse(body); return response?.ResponseCode === 'RT01' && String(response?.ErrorCode) === '0' && String(response?.Status).toLowerCase() === 'success'; }
 export function dpdRejection(body: any) {
   const errors = Array.isArray(body?.Response?.Error) ? body.Response.Error : [];
   const messages = errors.map((item: any) => String(item?.Description ?? item?.Message ?? '').trim()).filter(Boolean).slice(0, 5);
@@ -57,4 +57,8 @@ export function dpdPdf(body: any): Buffer | null {
   if (!raw || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return null;
   const bytes = Buffer.from(raw, 'base64');
   return bytes.subarray(0, 4).toString('ascii') === '%PDF' ? bytes : null;
+}
+// Pdfdownload 是 AJ Worldwide 运单；真正的 DPD 标签由 Label 字段返回。
+export function dpdLabelPdf(body: any): Buffer | null {
+  return dpdPdf({ Pdfdownload: dpdResponse(body)?.Label });
 }

@@ -26,6 +26,12 @@ const customerImportError = (error: unknown, fallback: string) =>
 export class OrdersService {
   constructor(private readonly prisma: PrismaService, private readonly pricing: PricingService, private readonly balanceAlerts: BalanceAlertsService, private readonly settings: SettingsService, private readonly products: ProductsService, private readonly dispatchQueue?: ShipmentDispatchQueueService, private readonly upsLabels?: UpsLabelService, private readonly tracking?: TrackingService) {}
 
+  private displayTrackingNumber(order: { carrierTrackingNumber: string | null; labels?: Array<{ trackingNumber: string | null }>; service?: { supplier?: { driverCode: string } } }) {
+    return order.service?.supplier?.driverCode === 'DPD_RELAY_UK'
+      ? order.labels?.find(label => label.trackingNumber)?.trackingNumber ?? order.carrierTrackingNumber
+      : order.carrierTrackingNumber;
+  }
+
   async createForCustomer(customerId: string, input: CreateOrderInput, options: { allowSandbox?: boolean; requestedServiceId?: string; openRequest?: { idempotencyKeyHash: string; requestHash: string } } = {}) {
     if (!input.boxes.length) throw new BadRequestException('至少需要一个箱号');
     const existing = await this.prisma.order.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
@@ -99,10 +105,10 @@ export class OrdersService {
   }
 
   async listForCustomer(customerId: string) {
-    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
+    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), false);
     return orders.map((order) => ({
-      id: order.id, orderNo: order.orderNo, carrierTrackingNumber: order.carrierTrackingNumber,
+      id: order.id, orderNo: order.orderNo, carrierTrackingNumber: this.displayTrackingNumber(order),
       currency: order.currency, recipientCountryCode: order.recipientCountryCode,
       prechargedAmount: order.prechargedAmount, finalReceivableAmount: order.finalReceivableAmount,
       estimatedChargeableKg: order.estimatedChargeableKg, shipmentStatus: order.shipmentStatus,
@@ -244,7 +250,7 @@ export class OrdersService {
   async listForAdmin() {
     const orders = await this.prisma.order.findMany({ include: { customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, code: true, name: true, carrierServiceType: true, supplier: { select: { driverCode: true, environment: true, carrier: { select: { name: true } } } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), true);
-    return orders.map((order) => ({ ...order, connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null } }));
+    return orders.map((order) => ({ ...order, carrierTrackingNumber: this.displayTrackingNumber(order), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null } }));
   }
   async getForAdmin(orderId: string) {
     const order = await this.prisma.order.findUnique({
@@ -258,19 +264,19 @@ export class OrdersService {
       },
     });
     if (!order) throw new NotFoundException('订单不存在');
-    return { ...order, connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
+    return { ...order, carrierTrackingNumber: this.displayTrackingNumber(order), boxes: order.boxes.map(box => ({ ...box, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? box.carrierTrackingNumber : box.carrierTrackingNumber })), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
   }
   async getLabelForAdmin(orderId: string, labelId: string) { const label = await this.prisma.shipmentLabel.findFirst({ where: { id: labelId, orderId }, select: { id: true, trackingNumber: true, contentType: true, content: true, sourceContent: true } }); if (!label) throw new NotFoundException('面单不存在'); return this.upsLabels ? this.upsLabels.ensure(label) : label; }
   async getForCustomer(customerId: string, orderId: string) {
     const order = await this.prisma.order.findFirst({ where: { id: orderId, customerId }, select: {
       id: true, orderNo: true, carrierTrackingNumber: true, clientReference: true, currency: true, estimatedChargeableKg: true, supplierActualWeightKg: true, prechargedAmount: true, finalReceivableAmount: true, shipmentStatus: true, feeStatus: true, recipientName: true, recipientCompany: true, recipientPhone: true, recipientCountryCode: true, recipientPostcode: true, recipientCity: true, recipientState: true, recipientAddressRaw: true, recipientAddressLine1: true, recipientAddressLine2: true, recipientAddressLine3: true, createdAt: true,
-      service: { select: { code: true, name: true } },
+      service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } },
       boxes: { select: { id: true, boxNo: true, carrierTrackingNumber: true, weightKg: true, lengthCm: true, widthCm: true, heightCm: true, items: { select: { id: true, chineseName: true, englishName: true, material: true, originCountryCode: true, harmonizedCode: true, sku: true, itemWeightKg: true, itemLengthCm: true, itemWidthCm: true, itemHeightCm: true, quantity: true, unitDeclaredValue: true, declaredValueCurrency: true } } } },
       labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true,
     } });
     if (!order) throw new NotFoundException('订单不存在');
     return {
-      id: order.id, orderNo: order.orderNo, carrierTrackingNumber: order.carrierTrackingNumber,
+      id: order.id, orderNo: order.orderNo, carrierTrackingNumber: this.displayTrackingNumber(order),
       clientReference: order.clientReference, currency: order.currency,
       estimatedChargeableKg: order.estimatedChargeableKg, supplierActualWeightKg: order.supplierActualWeightKg, prechargedAmount: order.prechargedAmount,
       finalReceivableAmount: order.finalReceivableAmount, shipmentStatus: order.shipmentStatus,
@@ -282,7 +288,7 @@ export class OrdersService {
       recipientState: order.recipientState, recipientAddressRaw: order.recipientAddressRaw,
       recipientAddressLine1: order.recipientAddressLine1, recipientAddressLine2: order.recipientAddressLine2, recipientAddressLine3: order.recipientAddressLine3,
       boxes: order.boxes.map((box) => ({
-        id: box.id, boxNo: box.boxNo, carrierTrackingNumber: box.carrierTrackingNumber,
+        id: box.id, boxNo: box.boxNo, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? box.carrierTrackingNumber : box.carrierTrackingNumber,
         weightKg: box.weightKg, lengthCm: box.lengthCm, widthCm: box.widthCm, heightCm: box.heightCm,
         items: box.items.map((item) => ({ id: item.id, chineseName: item.chineseName, englishName: item.englishName, material: item.material, originCountryCode: item.originCountryCode, harmonizedCode: item.harmonizedCode, sku: item.sku, itemWeightKg: item.itemWeightKg, itemLengthCm: item.itemLengthCm, itemWidthCm: item.itemWidthCm, itemHeightCm: item.itemHeightCm, quantity: item.quantity, unitDeclaredValue: item.unitDeclaredValue, declaredValueCurrency: item.declaredValueCurrency })),
       })),

@@ -4,7 +4,7 @@ import test from 'node:test';
 import { Prisma } from '@prisma/client';
 import { DpdRelayConfig, type DpdRelayProfile } from './dpd-relay.config';
 import { DpdRelayConnector, DpdRequestError } from './dpd-relay.connector';
-import { buildDpdShipment, dpdPdf, dpdRejection, dpdSuccess } from './dpd-relay.mapper';
+import { buildDpdShipment, dpdLabelPdf, dpdPdf, dpdRejection, dpdSuccess } from './dpd-relay.mapper';
 import { dpdTrackingStatus, mapDpdTrack } from './dpd-relay.tracking';
 import { getConnectorDriver, routeFieldSchema } from './connector-drivers.registry';
 import { normalizeRecipientAddress } from '../orders/recipient-address';
@@ -34,28 +34,37 @@ test('DPD UK driver rejects an incomplete shipper and HTTP production profile be
   assert.deepEqual(routeFieldSchema('DPD_RELAY_UK', 'NONE', {}).declarationRequired, ['englishName', 'quantity', 'unitDeclaredValue', 'declaredValueCurrency']);
 });
 
-test('DPD mapper sends a single domestic parcel with declared goods value and two address lines', () => {
+test('DPD mapper sends the validated minimal UK domestic request', () => {
   assert.equal(normalizeRecipientAddress(['High Street 1'], 'DPD_RELAY_UK').line1, 'High Street 1');
   const payload = buildDpdShipment(order, profile);
   assert.equal(payload.ShipmentValue, '11.00');
   assert.equal(payload.ProductCode, 'NDOC');
   assert.equal(payload.OriginName, profile.shipper.name);
-  assert.equal(payload.DestinationName, order.recipientName);
+  assert.equal(payload.DestinationName, 'UNITED KINGDOM');
   assert.equal(payload.ConsigneeAdd1, order.recipientAddressLine1);
   assert.equal(payload.Currency, 'GBP');
-  assert.equal(payload.Dimensions[0]?.ActualWeight, '1.500');
-  assert.equal(payload.ShipperContact, 'AVA');
+  assert.equal(payload.Weight, '1.500');
+  assert.equal(payload.ShipperMobile, '441234567890');
+  assert.equal('Dimensions' in payload, false);
+  assert.equal('Performa' in payload, false);
+  assert.equal('ShipperContact' in payload, false);
   assert.equal(payload.ConsigneePin, 'SW1A 1AA');
+  assert.equal(buildDpdShipment({ ...order, recipientAddressLine2: 'Floor 2' }, profile).ConsigneeAdd2, 'Floor 2');
   assert.throws(() => buildDpdShipment({ ...order, boxes: [order.boxes[0], order.boxes[0]] }, profile), /一票一件/);
-  assert.throws(() => buildDpdShipment({ ...order, recipientName: 'A'.repeat(31) }, profile), /DestinationName/);
+  assert.throws(() => buildDpdShipment({ ...order, recipientName: 'A'.repeat(41) }, profile), /收件人名称/);
   assert.throws(() => normalizeRecipientAddress(['A'.repeat(61)], 'DPD_RELAY_UK'), /超过 30/);
 });
 
 test('DPD responses require a real PDF and tracking events retain UK local time', () => {
   assert.equal(dpdSuccess({ ResponseCode: 'RT01', ErrorCode: '0', Status: 'Success' }), true);
+  assert.equal(dpdSuccess({ Response: { ResponseCode: 'RT01', ErrorCode: '0', Status: 'Success' } }), true);
   assert.deepEqual(dpdRejection({ ResponseCode: 'TD01', ErrorCode: '1', Response: { Status: 'Fail', Error: [{ Description: 'Invalid Vendor Code/Name..!' }, { Description: 'Invalid Service Name..!' }, { Description: 'Destination Cannot be Empty..!' }] } }), { explicit: true, messages: ['Invalid Vendor Code/Name..!', 'Invalid Service Name..!', 'Destination Cannot be Empty..!'] });
   assert.equal(dpdPdf({ Pdfdownload: Buffer.from('%PDF-1.4\n').toString('base64') })?.subarray(0, 4).toString(), '%PDF');
   assert.equal(dpdPdf({ Pdfdownload: Buffer.from('not a pdf').toString('base64') }), null);
+  const aj = Buffer.from('%PDF-1.4\nAJ').toString('base64');
+  const dpd = Buffer.from('%PDF-1.4\nDPD').toString('base64');
+  assert.equal(dpdLabelPdf({ Response: { Pdfdownload: aj, Label: dpd } })?.toString(), '%PDF-1.4\nDPD');
+  assert.equal(dpdLabelPdf({ Response: { Pdfdownload: aj, Label: '' } }), null);
   const track = mapDpdTrack({ ErrorCode: '0', Tracking: [{ AWBNo: '123', Status: 'SHIPMENT RECEIVED' }, { EventDate: '03/03/2023', EventTime: '1719', Location: 'LONDON', Status: 'SHIPMENT RECEIVED' }] }, '123');
   assert.equal(track.status, 'IN_TRANSIT');
   assert.equal(track.events[0]?.occurredAt.toISOString(), '2023-03-03T17:19:00.000Z');

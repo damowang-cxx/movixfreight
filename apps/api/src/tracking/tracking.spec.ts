@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { BadGatewayException } from '@nestjs/common';
 import { FedexRelayConnector } from '../connectors/fedex-relay.connector';
 import { UpsOfficialConnector, UpsRequestError } from '../connectors/ups-official.connector';
 import { mapFedexTrack, mapUpsTrack } from './tracking.mapper';
@@ -53,7 +54,15 @@ test('track connectors call read-only endpoints and do not request proof-of-deli
     await ups.track({ environment: 'production' } as any, 'token', '1ZABC');
     assert.equal(calls[0]?.url, 'https://direct.ship-api.com/fedex/track/v1/trackingnumbers');
     assert.equal(calls[0]?.init.method, 'POST');
-    assert.deepEqual(JSON.parse(String(calls[0]?.init.body)).trackingInfo, [{ trackingNumberInfo: { trackingNumber: '876123' } }]);
+    assert.deepEqual(calls[0]?.init.headers, {
+      Authorization: 'Bearer token',
+      'ship-api-authorization': 'Bearer secret',
+      'Content-Type': 'application/json',
+    });
+    assert.deepEqual(JSON.parse(String(calls[0]?.init.body)), {
+      includeDetailedScans: true,
+      trackingInfo: [{ trackingNumberInfo: { trackingNumber: '876123' } }],
+    });
     assert.equal(calls[1]?.url, 'https://onlinetools.ups.com/api/track/v1/details/1ZABC?locale=en_US&returnSignature=false&returnPOD=false');
     assert.equal(calls[1]?.init.method, 'GET');
   } finally { globalThis.fetch = original; }
@@ -171,4 +180,18 @@ test('polling error retains last successful status, then cancellation suppresses
   await service.syncDue();
   assert.equal(row.status, 'IN_TRANSIT'); assert.equal(row.syncStatus, 'ERROR'); assert.ok(row.nextSyncAt > new Date());
   row.order.shipmentStatus = 'CANCELLED'; await service.syncDue(); assert.equal(calls, 1);
+});
+
+test('FedEx tracking failure keeps upstream HTTP status and redacted error for admins', async () => {
+  const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', status: 'LABEL_CREATED', nextSyncAt: new Date(0), failureCount: 0, order: { orderNo: 'ORD-1', shipmentStatus: 'GENERATED', supplierRouteSnapshot: null, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
+  const logs: any[] = [];
+  const db: any = { shipmentTracking: { findMany: async () => [{ id: row.id }], updateMany: async () => ({ count: 1 }), findUniqueOrThrow: async () => row, update: async ({ data }: any) => Object.assign(row, data) }, connectorCallLog: { create: async ({ data }: any) => logs.push(data) } };
+  const fedex: any = { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => { throw new BadGatewayException({ message: 'FedEx 中转站调用失败', status: 403, errors: [{ code: 'TRACK_DENIED', message: 'Account 123456789 cannot access https://private.example/path' }] }); } };
+  await new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, fedex, {} as any, {} as any).syncDue();
+  assert.equal(row.syncStatus, 'ERROR');
+  assert.equal(row.publicMessage, '轨迹暂时无法更新，已保留上次结果，系统稍后重试');
+  assert.equal(logs[0].httpStatus, 403);
+  assert.match(logs[0].errorMessage, /TRACK_DENIED/);
+  assert.ok(!JSON.stringify(logs[0]).includes('123456789'));
+  assert.ok(!JSON.stringify(logs[0]).includes('private.example'));
 });

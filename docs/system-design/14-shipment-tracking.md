@@ -48,6 +48,13 @@ dc logs --tail=100 api worker
 
 ## 验收与边界
 
+### 2026-12-09 FedEx Track 联调结果
+
+- 生产环境两票已生成面单的运单通过中转站 Track 均返回 HTTP 403、`FORBIDDEN.ERROR`，因此 Worker 无法取得轨迹；返回码来自用户提供的服务器只读诊断结果。
+- 本地 Sandbox 使用同一中转站令牌，Rate 只读请求返回 HTTP 200，Track 请求（包括补充 `Accept`、`x-locale` 请求头，以及空请求体对照）均返回 HTTP 403、`FORBIDDEN.ERROR`。本地令牌直连 FedEx Sandbox 返回 HTTP 401，不能用来验证 FedEx 官方 Track 权限。
+- Ship-API Direct 公开的 [FedEx 接入指南](https://ship-api.com/direct/fedex) 确认：所有 FedEx 请求保留官方路径，使用 `https://direct.ship-api.com/fedex` 作为基础地址，另加 `ship-api-authorization: Bearer ...`；OAuth 令牌及标准 `Authorization` 头仍按指南发送。代码中的 Track 地址及认证头符合这份指南，FedEx 官方 Track 请求体也一致。指南没有给出 Track 单独开通条件或成功响应样本；现有 403 仍需由中转站确认是其账号权限、转发配置还是下游 FedEx Track 授权。
+- 按该指南重新执行本地只读测试：Sandbox OAuth 返回 HTTP 200、取得令牌；`POST /fedex/track/v1/trackingnumbers` 查询示例号返回 HTTP 403、`FORBIDDEN.ERROR`，没有轨迹结果。
+
 分别选一票既有 FedEx 和 UPS 生产面单，管理员详情点击“刷新轨迹”，等待 Worker 完成后比对承运商官方页面的扫描时间、地点及逐箱运单号。再用归属客户的 API Key 调用 `GET /api/open/v1/shipments/ORD-…/tracking`，确认只返回本客户数据；其他客户订单必须 `404`。Sandbox 结果不代替生产验收。
 
 生产账号若尚未开通 Track API 权限，系统保留旧扫描记录并显示同步失败；不要因轨迹失败而重新创建或取消运单。当前实现不提供客户主动刷新、Webhook 或历史超过 90 天的自动补建。订单状态和财务状态不随轨迹自动修改。

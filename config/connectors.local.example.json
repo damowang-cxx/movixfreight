@@ -85,7 +85,7 @@
         "userId": "填写渠道用户名",
         "password": "填写渠道密码",
         "customerCode": "填写渠道客户代码",
-        "vendorName": "AJERDPD",
+        "vendorName": "AD11",
         "serviceName": "DPD Next Day",
         "shipper": {
           "name": "",
