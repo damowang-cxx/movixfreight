@@ -279,13 +279,33 @@ cd ~/movixfreight
 bash infra/scripts/update-production.sh
 ```
 
-脚本会校验 Compose、拉取远程提交、发现数据库目录变更时安全停止、检查是否存在 `PROCESSING` 自动打单任务、备份 PostgreSQL、重建容器并轮询本机 API 就绪状态。确认提示可用 `--yes` 跳过：
+脚本会校验 Compose、固定目标提交、审查数据库变更白名单、检查 `PROCESSING` / `GENERATING` 打单任务、备份 PostgreSQL、重建镜像、执行已审查迁移并轮询 API 就绪状态。确认提示可用 `--yes` 跳过：
 
 ```bash
 bash infra/scripts/update-production.sh --yes
 ```
 
-如果更新涉及 `apps/api/prisma/`，脚本会在拉取前停止；必须按数据库变更流程手工审查/执行 SQL，不能让脚本自动执行 `db push`。
+数据库变更采用严格白名单，目前仅批准 `migrate-cost-weight-rounding.sql` 及其对应 schema 变更（新增可空 `weightRoundingStepKg Decimal(12,3)` 与正数约束）。脚本同时核对修改路径、迁移完整 Git blob 指纹和 schema 前后指纹；同名 SQL 被修改、其他 schema 差异或新增未知 Prisma 文件都会在备份和部署前被拦截。`--yes` 不绕过这些检查，脚本从不执行 `db push`。
+
+已审查迁移只在备份成功和镜像构建成功后运行，使用 `ON_ERROR_STOP`、单事务、5 秒锁超时及 60 秒语句超时。失败时 SQL 回滚且不启动新版本；现有数据库字段/约束不兼容时停止，不能把“同名字段存在”等同于迁移成功。已迁移数据库会核验类型、精度、可空性及实际约束，然后跳过 SQL。
+
+成功部署提交保存在 Git 元数据目录的 `movix-production-deployed`，未完成尝试使用 `.pending` 标记。构建、迁移或健康检查失败后可以重跑同一命令，不会因为 HEAD 已更新就误报最新版本；只有 API 就绪后才推进成功记录。迁移提交后不会自动回滚数据库。不要手工删除这些记录来跳过失败检查；换服务器、恢复备份或手工部署后需核对实际代码与数据库状态。
+
+### 首次从旧版更新脚本升级
+
+旧脚本会在拉取包含数据库变更的提交前拦截。将新版脚本保存到系统临时文件，从外部运行；无需覆盖工作区文件或绕过干净检查。先把本次脚本改动提交并推送到 GitHub，再在服务器执行：
+
+```bash
+cd ~/movixfreight
+git fetch origin main
+update_commit="$(git rev-parse 'FETCH_HEAD^{commit}')"
+update_script="$(mktemp)"
+git show "$update_commit:infra/scripts/update-production.sh" > "$update_script"
+MOVIX_PROJECT_DIR="$PWD" bash "$update_script"
+rm -f "$update_script"
+```
+
+新版脚本仍会校验所部署目标中的数据库内容。以后直接使用原来的更新命令。增加新的白名单项必须审查完整 SQL、schema 转换和重试行为，并扩充 `node --test infra/scripts/update-production.test.mjs` 测试，不允许仅按文件名放行。
 
 前端版本更新从双前端容器提供的 `version.json` 检测；普通刷新依赖 HTML 的 `Cache-Control: no-cache, must-revalidate` 加载新版哈希资源。更新后应检查以下响应头及版本文件（管理员端的 `/admin/` 前缀由宿主机 Nginx 转发）：
 
