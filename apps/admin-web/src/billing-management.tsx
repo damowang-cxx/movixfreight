@@ -378,7 +378,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const declaredActual = order?.boxes?.length ? order.boxes.reduce((sum: number, box: any) => sum + Number(box.weightKg), 0) : null;
   const comparisons = order ? [
     { key: 'actual', metric: '实重', system: weight(declaredActual), supplier: weight(order.supplierActualWeightKg), delta: difference(weightDifference(order.supplierActualWeightKg, declaredActual), weight) },
-    { key: 'chargeable', metric: '收费重', system: weight(order.estimatedChargeableKg), supplier: weight(order.finalChargeableWeightKg), delta: difference(weightDifference(order.finalChargeableWeightKg, order.estimatedChargeableKg), weight) },
+    { key: 'chargeable', metric: '收费重（系统重算）', system: detail.systemChargeableWeightKg == null ? '暂无有效重算' : weight(detail.systemChargeableWeightKg), supplier: weight(order.finalChargeableWeightKg), delta: difference(weightDifference(order.finalChargeableWeightKg, detail.systemChargeableWeightKg), weight) },
     ...(detail.cost.components ?? []).map((component: any) => ({
       key: component.key, metric: component.label, system: component.system == null ? (component.key === 'FUEL' ? '客户燃油按系统规则计收' : component.key === 'SURCHARGE' ? '见客户附加费明细' : '无法核对') : money(component.system, detail.cost.systemCurrency),
       supplier: money(component.supplier, source?.currency),
@@ -429,7 +429,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       { title: '客户', render: (_, item: any) => item.customer?.username },
       { title: '服务', render: (_, item: any) => item.service?.name },
       { title: '下单时间', dataIndex: 'createdAt', render: (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' },
-      { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg), weight) },
+      { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.systemChargeableWeightKg), weight) },
       { title: '基础成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">无法核对</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
       { title: '状态', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
       { title: '操作', fixed: 'right', width: 100, render: (_, item: any) => <Button size="small" disabled={busy} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button> },
@@ -503,6 +503,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
           { key: 'order', label: '系统订单', children: order.orderNo },
           { key: 'customer', label: '客户', children: order.customer?.username },
+          { key: 'estimate', label: '下单预估收费重', children: weight(order.estimatedChargeableKg) },
           { key: 'status', label: '状态', children: statusTag(reconciliation?.status ?? 'AWAITING_INVOICE', reviewLabels) },
           ...(source ? [{ key: 'source', label: '账单来源', span: 3, children: <>{source.batch.originalFilename} · 第 {source.lineNo} 行{raw?.invoiceNumber && <> · 发票 {raw.invoiceNumber}</>}</> }] : []),
         ]} />

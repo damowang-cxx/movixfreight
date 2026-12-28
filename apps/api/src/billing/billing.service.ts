@@ -1,4 +1,5 @@
 import { baseFreightReview, invoiceSettlement } from './invoice-settlement';
+import { reconciliationChargeableWeight } from './reconciliation-weight';
 import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { ActualDataSource, CancellationRefundStatus, CustomerStatus, FeeStatus, MeasurementMethod, Prisma, ReconciliationStatus, ShipmentStatus, SupplierBillImportStatus, SupplierBillMatchStatus, WalletLedgerType } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -278,6 +279,7 @@ export class BillingService {
       const cost = this.compareSupplierCost(reconciliation?.sourceLine, quote);
       results[index] = {
         ...order,
+        systemChargeableWeightKg: reconciliationChargeableWeight(quote),
         baseCostAnomaly: reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION && cost.baseReview.anomaly,
         baseCostAnomalyReason: cost.baseReview.reason,
         reconciliationId: reconciliation?.id,
@@ -319,6 +321,7 @@ export class BillingService {
     }
     return {
       order: detail, reconciliation, quote, quoteError,
+      systemChargeableWeightKg: reconciliationChargeableWeight(quote),
       supplierFeeBreakdown: fedexFeeBreakdown(reconciliation?.sourceLine.rawData),
       cost: this.compareSupplierCost(reconciliation?.sourceLine, quote),
     };
