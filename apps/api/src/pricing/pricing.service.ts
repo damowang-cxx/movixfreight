@@ -1,15 +1,16 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { BillingMethod, ChannelEnvironment, CostBillingUnit, CostPostcodeRuleType, PriceVersionStatus, Prisma, ProfitMode, ProfitScope } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
-import { calculateCustomerQuote, calculateSupplierPriceColumnCost, calculateVolumeM3, calculateVolumetricWeightKg, maxChargeableWeight, type ProfitRule } from '@movix/pricing-engine';
+import { calculateCustomerQuote, calculateSupplierPriceColumnCost, calculateVolumeM3, roundChargeableWeightKg, type ProfitRule } from '@movix/pricing-engine';
+import { calculateSurcharges, validateRules, type SurchargeRule, type Variables } from './surcharge-rules';
 import * as XLSX from 'xlsx';
 import { NEXTSLS_DPD_DRIVER, resolveNextslsDpdService } from '../connectors/nextsls-dpd-routing';
 
 type ProfitRow = { countryCode: string; mode: ProfitMode; value: string };
 type ProfitVersionInput = { serviceId: string; versionNo: string; scope: ProfitScope; scopeTargetId?: string | null; sourceCostVersionId?: string | null; defaultMode?: ProfitMode; defaultValue?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo?: string | null; rows?: ProfitRow[] };
-export type QuoteBoxDimensions = { lengthCm: string; widthCm: string; heightCm: string };
-export type QuoteOptions = { asOf?: Date; useProvidedChargeableWeights?: boolean };
-type CostTableInput = { supplierId: string; versionNo: string; countriesText: string; carrierServiceCode?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo: string; minWeightKg: string; maxWeightKg?: string; minBoxes: number; maxBoxes?: number };
+export type QuoteBoxDimensions = { lengthCm: string; widthCm: string; heightCm: string; weightKg?: string; finalChargeableWeightKg?: string };
+export type QuoteOptions = { asOf?: Date; useProvidedChargeableWeights?: boolean; surchargeSnapshot?: { rules: SurchargeRule[]; levelId?: string } };
+type CostTableInput = { supplierId: string; versionNo: string; countriesText: string; carrierServiceCode?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo: string; minWeightKg: string; maxWeightKg?: string; minBoxes: number; maxBoxes?: number; weightRoundingStepKg?: string | null };
 type GridRule = { minKg: string; maxKg?: string; billingUnit: CostBillingUnit };
 type PriceColumn = { countryCode: string; postcodeRuleType: CostPostcodeRuleType; postcodeRuleStart: string; postcodeRuleEnd?: string; minimumPerShipment: string; minimumPerBox: string; registrationFee: string; operationFeePerKg: string; prices: string[] };
 type ParsedGrid = { rules: GridRule[]; columns: PriceColumn[] };
@@ -19,6 +20,17 @@ const EUROPEAN_COUNTRIES = [['AT', '奥地利'], ['BE', '比利时'], ['BG', '�
 @Injectable()
 export class PricingService {
   constructor(private readonly prisma: PrismaService) {}
+
+  async surchargeServices() { return this.prisma.service.findMany({ select: { id: true, name: true, code: true, currency: true, supplierId: true, overweightRule: true, supplier: { select: { name: true } } }, orderBy: { name: 'asc' } }); }
+  async saveSurchargeRules(serviceId: string, input: unknown) {
+    let rules: SurchargeRule[];
+    try { rules = validateRules(input); } catch (error) { throw new BadRequestException((error as Error).message); }
+    const service = await this.prisma.service.findUnique({ where: { id: serviceId } });
+    if (!service) throw new NotFoundException('服务不存在');
+    const levelIds = [...new Set(rules.flatMap(rule => Object.keys(rule.levelPrices)))];
+    if (levelIds.length && await this.prisma.customerLevel.count({ where: { id: { in: levelIds }, enabled: true } }) !== levelIds.length) throw new BadRequestException('客户等级不存在或已停用');
+    return this.prisma.service.update({ where: { id: serviceId }, data: { overweightEnabled: rules.some(rule => rule.enabled), overweightRule: { version: 1, rules } as unknown as Prisma.InputJsonValue } });
+  }
 
   private async ensureCountries() { await this.prisma.country.createMany({ data: EUROPEAN_COUNTRIES.map(([code, chineseName]) => ({ code, chineseName })), skipDuplicates: true }); }
   async countries() { await this.ensureCountries(); return this.prisma.country.findMany({ orderBy: { code: 'asc' } }); }
@@ -37,15 +49,17 @@ export class PricingService {
   async costTable(id: string) { await this.ensureCountries(); const table = await this.prisma.supplierCostVersion.findUnique({ where: { id }, include: { supplier: { include: { carrier: true } }, countries: { include: { country: true } }, rows: { include: { tiers: { orderBy: { minKg: 'asc' } } } } } }); if (!table) throw new NotFoundException('成本表不存在'); return table; }
 
   async createCostTable(input: CostTableInput) {
+    const weightRoundingStepKg = this.normalizeWeightRoundingStep(input.weightRoundingStepKg);
     await this.ensureCountries(); const countries = await this.resolveCountries(input.countriesText); const header = this.normalizeHeader(input); const supplier = await this.prisma.supplier.findUnique({ where: { id: input.supplierId } }); if (!supplier) throw new NotFoundException('供应商连接不存在');
     const carrierServiceCode = this.costServiceCode(supplier.driverCode, input.carrierServiceCode); const status = input.status ?? PriceVersionStatus.ACTIVE; if (status === PriceVersionStatus.ACTIVE || status === PriceVersionStatus.SCHEDULED) await this.assertNoCostTableOverlap(input.supplierId, countries.map((item) => item.code), header, undefined, carrierServiceCode);
-    try { return await this.prisma.supplierCostVersion.create({ data: { versionNo: input.versionNo.trim(), carrierServiceCode, currency: input.currency, status, effectiveFrom: header.start, effectiveTo: header.end, minWeightKg: header.minWeight, maxWeightKg: header.maxWeight, minBoxes: header.minBoxes, maxBoxes: header.maxBoxes, carrierId: supplier.carrierId, supplierConnectionId: supplier.id, countries: { create: countries.map((country) => ({ countryCode: country.code })) } }, include: { countries: { include: { country: true } } } }); } catch { throw new ConflictException('成本表版本号已存在或参数无效'); }
+    try { return await this.prisma.supplierCostVersion.create({ data: { versionNo: input.versionNo.trim(), carrierServiceCode, currency: input.currency, status, effectiveFrom: header.start, effectiveTo: header.end, minWeightKg: header.minWeight, maxWeightKg: header.maxWeight, minBoxes: header.minBoxes, maxBoxes: header.maxBoxes, weightRoundingStepKg, carrierId: supplier.carrierId, supplierConnectionId: supplier.id, countries: { create: countries.map((country) => ({ countryCode: country.code })) } }, include: { countries: { include: { country: true } } } }); } catch { throw new ConflictException('成本表版本号已存在或参数无效'); }
   }
   async updateCostTable(tableId: string, input: CostTableInput) {
+    const weightRoundingStepKg = this.normalizeWeightRoundingStep(input.weightRoundingStepKg);
     const existing = await this.costTable(tableId); await this.ensureCountries(); const countries = await this.resolveCountries(input.countriesText); const header = this.normalizeHeader(input); const supplier = await this.prisma.supplier.findUnique({ where: { id: input.supplierId } }); if (!supplier) throw new NotFoundException('供应商连接不存在');
     const carrierServiceCode = this.costServiceCode(supplier.driverCode, input.carrierServiceCode); if (existing.rows.length && existing.carrierServiceCode !== carrierServiceCode) throw new ConflictException('已写入价格的成本表不能更改 001/002 服务；请新建成本表'); const status = input.status ?? PriceVersionStatus.ACTIVE; if (status === PriceVersionStatus.ACTIVE || status === PriceVersionStatus.SCHEDULED) await this.assertNoCostTableOverlap(supplier.id, countries.map((item) => item.code), header, tableId, carrierServiceCode);
     const countriesChanged = existing.countries.map((item) => item.countryCode).sort().join(',') !== countries.map((item) => item.code).sort().join(',');
-    try { await this.prisma.$transaction(async (tx) => { if (countriesChanged) await tx.supplierCostRate.deleteMany({ where: { versionId: tableId } }); await tx.supplierCostVersion.update({ where: { id: tableId }, data: { versionNo: input.versionNo.trim(), carrierServiceCode, currency: input.currency, status, effectiveFrom: header.start, effectiveTo: header.end, minWeightKg: header.minWeight, maxWeightKg: header.maxWeight, minBoxes: header.minBoxes, maxBoxes: header.maxBoxes, carrierId: supplier.carrierId, supplierConnectionId: supplier.id, ...(countriesChanged ? { countries: { deleteMany: {}, create: countries.map((country) => ({ countryCode: country.code })) } } : {}) } }); }); } catch { throw new ConflictException('成本表版本号已存在或参数无效'); }
+    try { await this.prisma.$transaction(async (tx) => { if (countriesChanged) await tx.supplierCostRate.deleteMany({ where: { versionId: tableId } }); await tx.supplierCostVersion.update({ where: { id: tableId }, data: { versionNo: input.versionNo.trim(), carrierServiceCode, currency: input.currency, status, effectiveFrom: header.start, effectiveTo: header.end, minWeightKg: header.minWeight, maxWeightKg: header.maxWeight, minBoxes: header.minBoxes, maxBoxes: header.maxBoxes, weightRoundingStepKg, carrierId: supplier.carrierId, supplierConnectionId: supplier.id, ...(countriesChanged ? { countries: { deleteMany: {}, create: countries.map((country) => ({ countryCode: country.code })) } } : {}) } }); }); } catch { throw new ConflictException('成本表版本号已存在或参数无效'); }
     return { ...(await this.costTable(tableId)), priceMatrixCleared: countriesChanged };
   }
 
@@ -70,8 +84,22 @@ export class PricingService {
 
   async quote(customerId: string, serviceId: string, countryCode: string, chargeableWeightsKg: string[], postcode?: string, boxes: QuoteBoxDimensions[] = [], options: QuoteOptions = {}) {
     const now = options.asOf ?? new Date(); const destination = await this.resolveDestinationCountry(countryCode); const service = await this.prisma.service.findUnique({ where: { id: serviceId }, include: { supplier: { include: { carrier: { include: { fuelSurcharges: { where: { effectiveFrom: { lte: now }, effectiveTo: { gte: now } } } } } } }, remoteAreaTemplate: { include: { rules: true } } } }); if (!service?.enabled || !service.supplier.enabled || !service.supplier.carrier.enabled) throw new NotFoundException('可用服务不存在');
-    const volumesM3 = boxes.map((box) => calculateVolumeM3(box.lengthCm, box.widthCm, box.heightCm)); let quotedWeightsKg = chargeableWeightsKg;
-    if (service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && !options.useProvidedChargeableWeights) { const divisor = service.volumetricDivisor; if (!divisor || !volumesM3.length) throw new NotFoundException('该服务缺少计抛系数或箱子尺寸'); const volumetricWeights = boxes.map((box) => calculateVolumetricWeightKg(box.lengthCm, box.widthCm, box.heightCm, divisor.toString())); if (service.measurementMethod === 'PER_SHIPMENT' && chargeableWeightsKg.length === 1 && volumetricWeights.length > 1) { const total = volumetricWeights.reduce((sum, weight) => sum.plus(weight), new Prisma.Decimal(0)); volumetricWeights.splice(0, volumetricWeights.length, total.toFixed(3)); } if (chargeableWeightsKg.length !== volumetricWeights.length) throw new NotFoundException('重量与箱子尺寸数量不一致'); quotedWeightsKg = chargeableWeightsKg.map((weight, index) => maxChargeableWeight(weight, volumetricWeights[index]!)); }
+    const volumesM3 = boxes.map((box) => calculateVolumeM3(box.lengthCm, box.widthCm, box.heightCm));
+    let unroundedWeightsKg = chargeableWeightsKg;
+    let quotedWeightsKg = chargeableWeightsKg;
+    if (service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && !options.useProvidedChargeableWeights) {
+      const divisor = service.volumetricDivisor;
+      if (!divisor || divisor.lte(0) || !volumesM3.length) throw new NotFoundException('该服务缺少有效计抛系数或箱子尺寸');
+      const volumetricWeights = boxes.map((box) => new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm).div(divisor));
+      const legacyVolumetricWeights = volumetricWeights.map((weight) => new Prisma.Decimal(weight.toFixed(3)));
+      if (service.measurementMethod === 'PER_SHIPMENT' && chargeableWeightsKg.length === 1 && volumetricWeights.length > 1) {
+        volumetricWeights.splice(0, volumetricWeights.length, volumetricWeights.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)));
+        legacyVolumetricWeights.splice(0, legacyVolumetricWeights.length, legacyVolumetricWeights.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)));
+      }
+      if (chargeableWeightsKg.length !== volumetricWeights.length) throw new NotFoundException('重量与箱子尺寸数量不一致');
+      unroundedWeightsKg = chargeableWeightsKg.map((weight, index) => Prisma.Decimal.max(weight, volumetricWeights[index]!).toString());
+      quotedWeightsKg = chargeableWeightsKg.map((weight, index) => Prisma.Decimal.max(weight, legacyVolumetricWeights[index]!).toFixed(3));
+    }
     if (service.billingMethod === BillingMethod.VOLUME) throw new BadRequestException('当前成本表格式首期不支持按体积计费服务');
     const totalWeight = quotedWeightsKg.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)); const boxCount = boxes.length || quotedWeightsKg.length;
     if (service.supplier.driverCode === NEXTSLS_DPD_DRIVER && destination !== 'GB') throw new BadRequestException('新智慧 DPD 仅支持英国国内 GB 目的地');
@@ -79,10 +107,41 @@ export class PricingService {
     const candidates = await this.prisma.supplierCostVersion.findMany({ where: { supplierConnectionId: service.supplierId, carrierServiceCode: selectedService?.serviceCode ?? null, status: PriceVersionStatus.ACTIVE, effectiveFrom: { lte: now }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: now } }], countries: { some: { countryCode: destination } } }, include: { rows: { where: { countryCode: destination }, include: { tiers: true } }, countries: true } });
     const tables = candidates.filter((table) => totalWeight.greaterThanOrEqualTo(table.minWeightKg) && (!table.maxWeightKg || totalWeight.lessThanOrEqualTo(table.maxWeightKg)) && boxCount >= table.minBoxes && (!table.maxBoxes || boxCount <= table.maxBoxes)); if (!tables.length) throw new NotFoundException(`目的国 ${destination} 的重量、箱数或生效期暂无匹配成本表`); if (tables.length > 1) throw new ConflictException('存在多个匹配成本表，请检查适用范围是否重叠');
     const table = tables[0]!; const rate = this.matchPriceColumn(table.rows, postcode, destination, table.versionNo);
+    const weightRoundingStepKg = table.weightRoundingStepKg?.toString() ?? null;
+    if (weightRoundingStepKg) {
+      if (service.measurementMethod === 'PER_SHIPMENT') {
+        unroundedWeightsKg = [unroundedWeightsKg.reduce((sum, weight) => sum.plus(weight), new Prisma.Decimal(0)).toString()];
+      }
+      quotedWeightsKg = unroundedWeightsKg.map((weight) => roundChargeableWeightKg(weight, weightRoundingStepKg));
+    }
     let supplier: ReturnType<typeof calculateSupplierPriceColumnCost>; try { supplier = calculateSupplierPriceColumnCost({ chargeableWeightsKg: quotedWeightsKg, boxCount, minimumPerBox: rate.minimumPerBox.toString(), minimumPerShipment: rate.minimumPerShipment.toString(), registrationFee: rate.registrationFee.toString(), operationFeePerKg: rate.operationFeePerKg.toString(), tiers: rate.tiers.map((tier) => ({ minKg: tier.minKg.toString(), maxKg: tier.maxKg.toString(), amount: tier.fixedAmount.toString(), billingUnit: tier.billingUnit })) }); } catch (error) { throw new NotFoundException(error instanceof Error ? `成本表 ${table.versionNo}：${error.message}` : '成本表价格计算失败'); }
     const { version: profitVersion, row: profitRow } = await this.resolveProfitVersion(customerId, serviceId, destination, now, service.code);
-    const activeFuelSurcharges = service.supplier.carrier.fuelSurcharges; if (activeFuelSurcharges.length > 1) throw new ConflictException(`尾程渠道 ${service.supplier.carrier.name} 存在多个有效燃油费率，请先修正燃油费时间区间`); const activeFuelSurcharge = activeFuelSurcharges[0]; const normalizedPostcode = this.normalizePostcode(postcode); const remoteMatched = Boolean(service.remoteFeeEnabled && service.remoteAreaTemplate && normalizedPostcode && service.remoteAreaTemplate.rules.some((rule) => rule.countryCode === destination && (rule.ruleType === 'EXACT' ? normalizedPostcode === this.normalizePostcode(rule.ruleValue) : normalizedPostcode.startsWith(this.normalizePostcode(rule.ruleValue))))); const customerQuote = calculateCustomerQuote(supplier.supplierBaseFreight, { mode: profitRow.mode === ProfitMode.PERCENT_OF_COST ? 'PERCENT_OF_COST' : 'FIXED_AMOUNT', value: profitRow.value.toString() } satisfies ProfitRule, { fuelPercent: activeFuelSurcharge?.percent.toString(), remoteFee: remoteMatched ? service.remoteFeeAmount?.toString() : undefined }); const total = new Prisma.Decimal(customerQuote.total).plus(supplier.registrationFee).plus(supplier.operationFee).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2);
-    return { carrierServiceCode: selectedService?.serviceCode ?? null, postcodeRuleVersion: selectedService?.ruleVersion ?? null, postcodeMatchedRule: selectedService?.matchedRule ?? null, currency: table.currency, countryCode: destination, postcode, billingMethod: service.billingMethod, totalVolumeM3: volumesM3.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)).toDecimalPlaces(6).toFixed(6), calculatedChargeableWeightsKg: quotedWeightsKg, costVersion: table.versionNo, priceColumn: { countryCode: rate.countryCode, postcodeRuleType: rate.postcodeRuleType, postcodeRuleStart: rate.postcodeRuleStart, postcodeRuleEnd: rate.postcodeRuleEnd }, profitVersion: profitVersion.versionNo, profitVersionId: profitVersion.id, profitScope: profitVersion.scope, profitScopeTargetId: profitVersion.scopeTargetId, profitRule: { countryCode: profitRow.countryCode, mode: profitRow.mode, value: profitRow.value.toString() }, remoteMatched, remoteTemplateCode: remoteMatched ? service.remoteAreaTemplate?.code : undefined, fuelSurcharge: activeFuelSurcharge ? { percent: activeFuelSurcharge.percent.toString(), effectiveFrom: activeFuelSurcharge.effectiveFrom, effectiveTo: activeFuelSurcharge.effectiveTo } : null, ...supplier, ...customerQuote, total };
+    const rules = options.surchargeSnapshot?.rules ?? ((service.overweightRule as any)?.version === 1 ? (service.overweightRule as any).rules as SurchargeRule[] : []);
+    let levelId = options.surchargeSnapshot?.levelId;
+    if (rules.some(rule => rule.enabled) && !options.surchargeSnapshot) {
+      const levels = await this.prisma.customerLevelAssignment.findMany({ where: { customerId, effectiveFrom: { lte: now }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: now } }], customerLevel: { enabled: true } } });
+      if (levels.length > 1) throw new ConflictException('客户存在重叠的有效等级');
+      levelId = levels[0]?.customerLevelId;
+    }
+    let surchargeItems: ReturnType<typeof calculateSurcharges> = [];
+    try {
+      if (rules.some(rule => rule.enabled)) {
+        if (!boxes.length || boxes.some(box => box.weightKg == null)) throw new Error('附加费检测需要每箱实重和长宽高');
+        const variables: Variables[] = boxes.map((box, index) => {
+          const volume = new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm);
+          const volumetric = service.volumetricDivisor?.gt(0) ? volume.div(service.volumetricDivisor) : new Prisma.Decimal(0);
+          if (!service.volumetricDivisor?.gt(0) && rules.some(rule => /\{volume\}/.test(rule.formula))) throw new Error('材积重公式需要设置服务计抛系数');
+          let chargeable = service.measurementMethod === 'PER_BOX' ? quotedWeightsKg[index] : options.useProvidedChargeableWeights && box.finalChargeableWeightKg != null ? box.finalChargeableWeightKg : service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC ? Prisma.Decimal.max(box.weightKg!, volumetric).toString() : box.weightKg!;
+          if (weightRoundingStepKg) chargeable = roundChargeableWeightKg(chargeable, weightRoundingStepKg);
+          return { weight: box.weightKg!, length: box.lengthCm, width: box.widthCm, height: box.heightCm, actual_volume: volume.div(1000000).toString(), volume: volumetric.toString(), chargeable_weight: chargeable };
+        });
+        surchargeItems = calculateSurcharges(rules, variables, levelId);
+      }
+    } catch (error) { throw new BadRequestException(`附加费计算失败：${(error as Error).message}`); }
+    const surchargeCost = surchargeItems.reduce((sum, item) => sum.plus(item.cost), new Prisma.Decimal(0)).toFixed(2);
+    const surchargePrice = surchargeItems.reduce((sum, item) => sum.plus(item.price), new Prisma.Decimal(0)).toFixed(2);
+    const activeFuelSurcharges = service.supplier.carrier.fuelSurcharges; if (activeFuelSurcharges.length > 1) throw new ConflictException(`尾程渠道 ${service.supplier.carrier.name} 存在多个有效燃油费率，请先修正燃油费时间区间`); const activeFuelSurcharge = activeFuelSurcharges[0]; const normalizedPostcode = this.normalizePostcode(postcode); const remoteMatched = Boolean(service.remoteFeeEnabled && service.remoteAreaTemplate && normalizedPostcode && service.remoteAreaTemplate.rules.some((rule) => rule.countryCode === destination && (rule.ruleType === 'EXACT' ? normalizedPostcode === this.normalizePostcode(rule.ruleValue) : normalizedPostcode.startsWith(this.normalizePostcode(rule.ruleValue))))); const customerQuote = calculateCustomerQuote(supplier.supplierBaseFreight, { mode: profitRow.mode === ProfitMode.PERCENT_OF_COST ? 'PERCENT_OF_COST' : 'FIXED_AMOUNT', value: profitRow.value.toString() } satisfies ProfitRule, { fuelPercent: activeFuelSurcharge?.percent.toString(), remoteFee: remoteMatched ? service.remoteFeeAmount?.toString() : undefined }); const total = new Prisma.Decimal(customerQuote.total).plus(supplier.registrationFee).plus(supplier.operationFee).plus(surchargePrice).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2);
+    return { carrierServiceCode: selectedService?.serviceCode ?? null, postcodeRuleVersion: selectedService?.ruleVersion ?? null, postcodeMatchedRule: selectedService?.matchedRule ?? null, currency: table.currency, countryCode: destination, postcode, billingMethod: service.billingMethod, totalVolumeM3: volumesM3.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)).toDecimalPlaces(6).toFixed(6), unroundedChargeableWeightsKg: unroundedWeightsKg, weightRoundingStepKg, calculatedChargeableWeightsKg: quotedWeightsKg, costVersion: table.versionNo, priceColumn: { countryCode: rate.countryCode, postcodeRuleType: rate.postcodeRuleType, postcodeRuleStart: rate.postcodeRuleStart, postcodeRuleEnd: rate.postcodeRuleEnd }, profitVersion: profitVersion.versionNo, profitVersionId: profitVersion.id, profitScope: profitVersion.scope, profitScopeTargetId: profitVersion.scopeTargetId, profitRule: { countryCode: profitRow.countryCode, mode: profitRow.mode, value: profitRow.value.toString() }, remoteMatched, remoteTemplateCode: remoteMatched ? service.remoteAreaTemplate?.code : undefined, fuelSurcharge: activeFuelSurcharge ? { percent: activeFuelSurcharge.percent.toString(), effectiveFrom: activeFuelSurcharge.effectiveFrom, effectiveTo: activeFuelSurcharge.effectiveTo } : null, ...supplier, ...customerQuote, surchargeItems, surchargeCost, surchargePrice, surchargeSnapshot: { rules, levelId }, supplierTotalCost: new Prisma.Decimal(supplier.supplierTotalCost).plus(surchargeCost).toFixed(2), total };
   }
 
   async quoteForCustomerUse(customerId: string, serviceId: string, countryCode: string, chargeableWeightsKg: string[], postcode?: string, boxes: QuoteBoxDimensions[] = []) {
@@ -216,6 +275,13 @@ export class PricingService {
   }
 
   private matchPriceColumn<T extends { countryCode: string; postcodeRuleType: CostPostcodeRuleType; postcodeRuleStart: string; postcodeRuleEnd: string | null }>(rows: T[], postcode: string | undefined, countryCode: string, versionNo: string): T { const normalized = this.normalizePostcode(postcode); const specific = rows.filter((row) => row.postcodeRuleType === CostPostcodeRuleType.EXACT ? Boolean(normalized) && normalized === row.postcodeRuleStart : row.postcodeRuleType === CostPostcodeRuleType.NUMERIC_RANGE ? this.inNumericRange(normalized, row.postcodeRuleStart, row.postcodeRuleEnd!) : false); if (specific.length > 1) throw new ConflictException(`成本表 ${versionNo} 的 ${countryCode} 邮编 ${normalized || '空'} 命中多个具体价格列`); if (specific.length === 1) return specific[0]!; const defaults = rows.filter((row) => row.postcodeRuleType === CostPostcodeRuleType.DEFAULT); if (defaults.length > 1) throw new ConflictException(`成本表 ${versionNo} 的 ${countryCode} 存在多个默认价格列`); if (defaults.length === 1) return defaults[0]!; throw new NotFoundException(`成本表 ${versionNo} 的 ${countryCode} 邮编 ${normalized || '空'} 暂无可用成本价格`); }
+  private normalizeWeightRoundingStep(value: string | null | undefined) {
+    if (value == null) return value;
+    if (!/^\d+(\.\d{1,3})?$/.test(value)) throw new BadRequestException('收费重进位单位须为正数，最多三位小数');
+    const step = new Prisma.Decimal(value);
+    if (step.lte(0) || step.gte(1_000_000_000)) throw new BadRequestException('收费重进位单位须大于 0 且小于 1000000000 kg');
+    return step;
+  }
   private normalizeHeader(input: CostTableInput) { if (!input.effectiveTo?.trim()) throw new BadRequestException('成本表必须填写生效结束时间'); const start = new Date(input.effectiveFrom); const end = new Date(input.effectiveTo); const minWeight = this.decimal(input.minWeightKg, '最小重量'); const maxWeight = input.maxWeightKg ? this.decimal(input.maxWeightKg, '最大重量') : null; const minBoxes = Number(input.minBoxes); const maxBoxes = input.maxBoxes === undefined || input.maxBoxes === null ? null : Number(input.maxBoxes); if (!input.versionNo.trim() || minWeight.lessThan(0) || (maxWeight && maxWeight.lessThan(minWeight)) || !Number.isInteger(minBoxes) || minBoxes < 1 || (maxBoxes !== null && (!Number.isInteger(maxBoxes) || maxBoxes < minBoxes))) throw new BadRequestException('成本表版本或适用范围无效'); this.validateDates(start, end); return { start, end, minWeight, maxWeight, minBoxes, maxBoxes }; }
   private parseRange(value: string, rowNo: number) { if (/^0\s*\+$/u.test(value)) return { minKg: '0', maxKg: '1' }; const bounded = value.match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/); const open = value.match(/^(\d+(?:\.\d+)?)\s*\+$/); if (bounded) { if (new Prisma.Decimal(bounded[2]!).lessThan(new Prisma.Decimal(bounded[1]!))) throw new BadRequestException(`第 ${rowNo} 行重量段无效`); return { minKg: bounded[1]!, maxKg: bounded[2]! }; } if (open) return { minKg: open[1]!, maxKg: undefined }; throw new BadRequestException(`第 ${rowNo} 行重量段格式无效，应为 0-1、1.01-2 或 71.01+`); }
   private parseUnit(value: string, rowNo: number) { const map: Record<string, CostBillingUnit> = { '按票': CostBillingUnit.PER_SHIPMENT, '按箱': CostBillingUnit.PER_BOX, '每KG': CostBillingUnit.PER_KG, '每kg': CostBillingUnit.PER_KG }; const unit = map[value]; if (!unit) throw new BadRequestException(`第 ${rowNo} 行计价单位必须为“按票”“按箱”或“每KG”`); return unit; }

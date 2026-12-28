@@ -18,12 +18,14 @@ import { validate } from 'class-validator';
 function orderHarness() {
   const wallet = { id: 'wallet1', currency: 'EUR', balance: new Prisma.Decimal(100) }; let saved: any; const savedOrders: any[] = []; const ledgers: any[] = []; let enqueues = 0; let quotes = 0;
   const requiredFields = new Set<string>();
-  const pricing: any = { resolveDestinationCountry: async (v: string) => v === '荷兰' ? 'NL' : v.toUpperCase(), quote: async () => { quotes++; return { total: '10', currency: 'EUR' }; } };
+  const pricing: any = { resolveDestinationCountry: async (v: string) => v === '荷兰' ? 'NL' : v.toUpperCase(), quote: async () => { quotes++; return { total: '10', currency: 'EUR', surchargeItems: [], surchargeSnapshot: { rules: [] } }; } };
   const resolved: any = { shipperCountryCode: 'BE', accountFingerprint: 'hash', supplier: { id: 'supplier1', code: 'UPS1', driverCode: 'UPS_OFFICIAL', environment: 'PRODUCTION' }, service: { id: 'service1', code: 'UPS_STANDARD', minPieces: 1, allowsMultiPiece: true, measurementMethod: 'PER_BOX' }, route: { id: 'route1', code: 'STANDARD', routeType: 'DEFAULT', carrierServiceType: '11', fieldSchema: routeFieldSchema('UPS_OFFICIAL', 'NONE', {}) } };
   const products: any = { resolveOrderRoute: async (_id: string, country: string, allowSandbox: boolean) => { if (country !== 'NL' || resolved.supplier.environment === 'SANDBOX' && !allowSandbox) throw new Error('无可用路由'); return resolved; }, resolvePublicServiceRoute: async (_id: string, country: string) => { if (!['NL', '荷兰'].includes(country) || resolved.supplier.environment !== 'PRODUCTION') throw new Error('服务不可用'); return resolved; } };
+  products.resolveCustomerOrderRoute = (id: string, country: string) => products.resolveOrderRoute(id, country, false);
+  pricing.quoteForCustomerUse = pricing.quote;
   const db: any = { order: { findUnique: async ({ where }: any) => savedOrders.find((order) => order.idempotencyKey === where.idempotencyKey || order.id === where.id) ?? null, findFirst: async ({ where }: any) => [...savedOrders].reverse().find((order) => order.customerId === where.customerId && order.idempotencyKey.startsWith(where.idempotencyKey.startsWith)) ?? null, findUniqueOrThrow: async () => saved, create: async ({ data }: any) => { saved = { id: `order${savedOrders.length + 1}`, ...data }; savedOrders.push(saved); return saved; } }, service: { findUnique: async ({ where }: any) => where.code === 'UPS_STANDARD' ? { id: 'service1' } : null, findFirst: async () => ({ id: 'service1', supplierId: 'supplier1' }) }, openApiIdempotencyRecord: { findUnique: async () => null, create: async () => ({}) }, customer: { findUnique: async () => ({ id: 'customer1', status: 'NORMAL', wallets: [wallet] }) }, customerWallet: { update: async ({ data }: any) => Object.assign(wallet, data) }, walletLedger: { create: async ({ data }: any) => ledgers.push(data) }, $transaction: async (cb: any, options: any) => { assert.equal(options.isolationLevel, 'Serializable'); return cb(db); } };
   const svc = new OrdersService(db, pricing, { evaluateInTransaction: async () => {} } as any, { requiredDeclarationFields: async () => [...requiredFields] } as any, products, { enqueue: async () => { enqueues++; } } as any);
-  const o = upsOrder(); const input: any = { supplierId: 'supplier1', idempotencyKey: 'key1', recipientName: o.recipientName, recipientPhone: o.recipientPhone, recipientCountryCode: '荷兰', recipientCity: o.recipientCity, recipientPostcode: o.recipientPostcode, recipientAddress: 'ABCDEFGHIJKLMNOPQRSTUVW 12', estimatedChargeableKg: '2', boxes: o.boxes.map(({ id, ...box }) => ({ ...box, boxNo: undefined })) };
+  const o = upsOrder(); const input: any = { clientReference: 'ERP-TEST-001', supplierId: 'supplier1', idempotencyKey: 'key1', recipientName: o.recipientName, recipientPhone: o.recipientPhone, recipientCountryCode: '荷兰', recipientCity: o.recipientCity, recipientPostcode: o.recipientPostcode, recipientAddress: 'ABCDEFGHIJKLMNOPQRSTUVW 12', estimatedChargeableKg: '2', boxes: o.boxes.map(({ id, ...box }) => ({ ...box, boxNo: undefined })) };
   return { svc, db, products, input, wallet, ledgers, resolved, requiredFields, saved: () => saved, savedOrders, counts: () => ({ enqueues, quotes }) };
 }
 
@@ -40,7 +42,7 @@ test('手工建单、Excel 预校验与提交、Open API 都执行当前全局�
   assert.match((await h.svc.previewImportForCustomer('customer1', 'orders.xlsx', [customerRow]))[0].error ?? '', /缺少原产国/);
   assert.match((await h.svc.importForCustomer('customer1', 'orders.xlsx', [customerRow]))[0].error ?? '', /缺少原产国/);
 
-  const shipment = { service: 'UPS_STANDARD', parcel_count: 1, declaration_currency: 'EUR', to_address: { name: 'Test Recipient', city: 'Amsterdam', country: 'NL', postcode: '1012JS', tel: '+31207654321', address_1: 'Dam 1' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 15, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] };
+  const shipment = { client_reference: 'ERP-TEST-001', service: 'UPS_STANDARD', parcel_count: 1, declaration_currency: 'EUR', to_address: { name: 'Test Recipient', city: 'Amsterdam', country: 'NL', postcode: '1012JS', tel: '+31207654321', address_1: 'Dam 1' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 15, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] };
   const open = new OpenApiShipmentsService(h.db, h.svc, { resolveDestinationCountry: async () => 'NL' } as any, {} as any);
   await assert.rejects(open.create({ customerId: 'customer1' } as any, 'new-key', { shipment } as any), /缺少原产国/);
   assert.equal(h.saved(), undefined);
@@ -49,7 +51,7 @@ test('手工建单、Excel 预校验与提交、Open API 都执行当前全局�
 });
 
 test('Open API 申报币种可随系统配置关闭，线路仍可单独要求', async () => {
-  const shipment = { service: 'UPS_STANDARD', parcel_count: 1, to_address: { name: 'Test Recipient', city: 'Amsterdam', country: 'NL', postcode: '1012JS', tel: '+31207654321', address_1: 'Dam 1' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 15, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] };
+  const shipment = { client_reference: 'ERP-TEST-001', service: 'UPS_STANDARD', parcel_count: 1, to_address: { name: 'Test Recipient', city: 'Amsterdam', country: 'NL', postcode: '1012JS', tel: '+31207654321', address_1: 'Dam 1' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 15, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] };
   assert.equal((await validate(plainToInstance(CreateOpenShipmentDto, { shipment }), { whitelist: true, forbidNonWhitelisted: true })).length, 0);
   const h = orderHarness();
   const open = new OpenApiShipmentsService(h.db, h.svc, { resolveDestinationCountry: async () => 'NL' } as any, {} as any);
@@ -223,7 +225,7 @@ test('Open API leaves long addresses for driver-specific splitting and downloads
   let createOptions: any; const orders: any = { createForCustomer: async (_c: string, input: any, options: any) => { created = input; createOptions = options; return { id: 'order1' }; }, dispatchSummary: () => ({ status: 'READY' }) };
   const open = new OpenApiShipmentsService(db, orders, { resolveDestinationCountry: async () => 'NL' } as any, { ensure: async (label: any) => label } as any);
   const customer: any = { customerId: 'customer1' };
-  await open.create(customer, 'external-key', { shipment: { service: 'UPS_STANDARD', parcel_count: 1, declaration_currency: 'EUR', to_address: { name: 'Recipient', city: 'Amsterdam', country: '荷兰', postcode: '1012JS', tel: '+31201234567', address_1: 'ABCDEFGHIJKLMNOPQRSTUVW', address_2: ' 12' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 10, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] } } as any);
+  await open.create(customer, 'external-key', { shipment: { client_reference: 'ERP-TEST-001', service: 'UPS_STANDARD', parcel_count: 1, declaration_currency: 'EUR', to_address: { name: 'Recipient', city: 'Amsterdam', country: '荷兰', postcode: '1012JS', tel: '+31201234567', address_1: 'ABCDEFGHIJKLMNOPQRSTUVW', address_2: ' 12' }, parcels: [{ client_weight: 1, client_length: 20, client_width: 10, client_height: 10, declarations: [{ name_en: 'Phone case' }] }] } } as any);
   assert.equal(created.recipientAddress, 'ABCDEFGHIJKLMNOPQRSTUVW 12'); assert.equal(created.supplierId, 'supplier1'); assert.equal(createOptions.requestedServiceId, 'service1');
   const result = await open.label(customer, 'ORD-1'); assert.equal(result.shipment.labels[1].box_no, 'BOX2');
   await assert.rejects(open.labelFile(customer, 'ORD-1'), /多个面单/); assert.equal((await open.labelFile(customer, 'ORD-1', 'label2')).id, 'label2');

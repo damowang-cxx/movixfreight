@@ -14,6 +14,7 @@
     "prisma:backfill-recipient-addresses": "tsx prisma/backfill-recipient-addresses.ts",
     "prisma:migrate-cost-postcode-columns": "prisma db execute --schema prisma/schema.prisma --file prisma/migrate-cost-postcode-columns.sql",
     "prisma:migrate-nextsls-dpd": "prisma db execute --schema prisma/schema.prisma --file prisma/migrate-nextsls-dpd-service-cost.sql",
+    "prisma:migrate-cost-weight-rounding": "prisma db execute --schema prisma/schema.prisma --file prisma/migrate-cost-weight-rounding.sql",
     "dpd:test": "tsx scripts/test-dpd-relay.ts"
   },
   "dependencies": {

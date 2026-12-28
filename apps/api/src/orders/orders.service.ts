@@ -12,6 +12,7 @@ import { assertUpsInput } from '../connectors/ups-official.mapper';
 import { UpsLabelService } from './ups-label.service';
 import { ProductsService } from '../products/products.service';
 import { TrackingService } from '../tracking/tracking.service';
+import { normalizeClientReference } from './client-reference';
 import { NEXTSLS_DPD_DRIVER } from '../connectors/nextsls-dpd-routing';
 
 export type ItemInput = { chineseName?: string; englishName?: string; material?: string; originCountryCode?: string; harmonizedCode?: string; quantity?: number; unitDeclaredValue?: string; declaredValueCurrency?: 'EUR' | 'GBP'; sku?: string; itemWeightKg?: string; itemLengthCm?: string; itemWidthCm?: string; itemHeightCm?: string };
@@ -41,8 +42,9 @@ export class OrdersService {
       if (options.openRequest) await this.assertOpenReplay(customerId, existing.id, options.openRequest);
       return existing;
     }
+    const clientReference = normalizeClientReference(input.clientReference);
     const orderNo = this.number('ORD');
-    const normalizedInput = { ...input, recipientCountryCode: await this.pricing.resolveDestinationCountry(input.recipientCountryCode), recipientState: input.recipientState?.trim() || undefined, boxes: this.normalizeBoxNumbers(input.boxes, orderNo) };
+    const normalizedInput = { ...input, clientReference, recipientCountryCode: await this.pricing.resolveDestinationCountry(input.recipientCountryCode), recipientState: input.recipientState?.trim() || undefined, boxes: this.normalizeBoxNumbers(input.boxes, orderNo) };
     this.assertBoxEstimates(normalizedInput);
     const resolved = options.requestedServiceId
       ? await this.products.resolvePublicServiceRoute(options.requestedServiceId, normalizedInput.recipientCountryCode)
@@ -71,13 +73,15 @@ export class OrdersService {
         : { create: { status: ShipmentDispatchJobStatus.BLOCKED, stage: 'UNSUPPORTED', reasonCode: 'DRIVER_NOT_SUPPORTED', publicMessage: '当前供应商连接暂不支持自动生成面单' } };
       const routeSnapshot = { driverCode: resolved.supplier.driverCode, environment: resolved.supplier.environment, accountFingerprint: resolved.accountFingerprint ?? null, shipperCountryCode: resolved.shipperCountryCode ?? null, packageOrder: normalizedInput.boxes.map(box => box.boxNo), boxEstimatedChargeableKg: normalizedInput.boxes.map(box => ({ boxNo: box.boxNo, estimatedChargeableKg: box.estimatedChargeableKg ?? null })), routeId: resolved.route.id, routeCode: resolved.route.code, routeName: resolved.route.name, routeType: resolved.route.routeType, supplierId: resolved.supplier.id, supplierCode: resolved.supplier.code, supplierName: resolved.supplier.name, carrierServiceType: resolved.supplier.driverCode === NEXTSLS_DPD_DRIVER ? quote.carrierServiceCode : resolved.route.carrierServiceType, postcodeRuleVersion: quote.postcodeRuleVersion, postcodeMatchedRule: quote.postcodeMatchedRule, fieldSchema: resolved.route.fieldSchema, internalServiceId: service.id, internalServiceCode: service.code };
       const order = await tx.order.create({ data: { orderNo, idempotencyKey: normalizedInput.idempotencyKey, customerId, serviceId: service.id, supplierRouteId: resolved.route.id, supplierRouteSnapshot: routeSnapshot as Prisma.InputJsonValue, shipmentStatus: ShipmentStatus.SUBMITTED, feeStatus: FeeStatus.PRECHARGED, currency: quote.currency, estimatedChargeableKg: normalizedInput.estimatedChargeableKg, prechargedAmount: precharge, recipientName: normalizedInput.recipientName, recipientCompany: normalizedInput.recipientCompany, recipientPhone: normalizedInput.recipientPhone, recipientCountryCode: normalizedInput.recipientCountryCode, recipientPostcode: normalizedInput.recipientPostcode, recipientCity: normalizedInput.recipientCity, recipientState: normalizedInput.recipientState ?? null, recipientAddressRaw: recipientAddress.raw, recipientAddressLine1: recipientAddress.line1, recipientAddressLine2: recipientAddress.line2, recipientAddressLine3: recipientAddress.line3, recipientResidential: normalizedInput.recipientResidential ?? false, clientReference: normalizedInput.clientReference?.trim() || null, taxWith: normalizedInput.taxWith ?? 0, taxNumber: normalizedInput.taxNumber?.trim() || null, deliveryWith: normalizedInput.deliveryWith ?? '', exportWith: normalizedInput.exportWith ?? 0, importWith: normalizedInput.importWith ?? 0, shipmentAttrs: (normalizedInput.shipmentAttrs ?? []) as Prisma.InputJsonValue, fromAddress: normalizedInput.fromAddress as Prisma.InputJsonValue | undefined, toAddress: normalizedInput.toAddress as Prisma.InputJsonValue | undefined, boxes: { create: normalizedInput.boxes.map(({ estimatedChargeableKg: _estimatedChargeableKg, ...box }) => ({ ...box, items: { create: box.items.map((item) => this.normalizeItem(item)) } })) }, dispatchJob, feeLines: { create: [
-        { feeType: 'SUPPLIER_WEIGHT_FREIGHT', amount: quote.weightFreight, currency: quote.currency, snapshot: { costVersion: quote.costVersion, carrierServiceCode: quote.carrierServiceCode, priceColumn: quote.priceColumn, estimatedChargeableKg: normalizedInput.estimatedChargeableKg, calculatedChargeableWeightsKg: quote.calculatedChargeableWeightsKg, billingMethod: quote.billingMethod } },
+        { feeType: 'SURCHARGE_RULES', amount: '0', currency: quote.currency, snapshot: JSON.parse(JSON.stringify(quote.surchargeSnapshot)) },
+        ...quote.surchargeItems.map(item => ({ feeType: `SURCHARGE_${item.code}`, amount: item.price, currency: quote.currency, snapshot: JSON.parse(JSON.stringify(item)) })),
+        { feeType: 'SUPPLIER_WEIGHT_FREIGHT', amount: quote.weightFreight, currency: quote.currency, snapshot: { costVersion: quote.costVersion, carrierServiceCode: quote.carrierServiceCode, priceColumn: quote.priceColumn, estimatedChargeableKg: normalizedInput.estimatedChargeableKg, unroundedChargeableWeightsKg: quote.unroundedChargeableWeightsKg, weightRoundingStepKg: quote.weightRoundingStepKg, calculatedChargeableWeightsKg: quote.calculatedChargeableWeightsKg, billingMethod: quote.billingMethod } },
         { feeType: 'SUPPLIER_MINIMUM_BOX_ADJUSTMENT', amount: quote.minimumPerBoxAdjustment, currency: quote.currency, snapshot: { costVersion: quote.costVersion, priceColumn: quote.priceColumn } },
         { feeType: 'SUPPLIER_MINIMUM_SHIPMENT_ADJUSTMENT', amount: quote.minimumPerShipmentAdjustment, currency: quote.currency, snapshot: { costVersion: quote.costVersion, priceColumn: quote.priceColumn } },
         { feeType: 'SUPPLIER_REGISTRATION_FEE', amount: quote.registrationFee, currency: quote.currency, snapshot: { costVersion: quote.costVersion, priceColumn: quote.priceColumn } },
         { feeType: 'SUPPLIER_OPERATION_FEE', amount: quote.operationFee, currency: quote.currency, snapshot: { costVersion: quote.costVersion, priceColumn: quote.priceColumn } },
         { feeType: 'SERVICE_PROFIT', amount: quote.serviceProfit, currency: quote.currency, snapshot: { profitVersion: quote.profitVersion, profitVersionId: quote.profitVersionId, scope: quote.profitScope, scopeTargetId: quote.profitScopeTargetId, rule: quote.profitRule } },
-        { feeType: 'FUEL', amount: quote.fuelFee, currency: quote.currency, snapshot: {} }, { feeType: 'REMOTE', amount: quote.remoteFee, currency: quote.currency, snapshot: {} }, { feeType: 'OVERWEIGHT', amount: quote.overweightFee, currency: quote.currency, snapshot: {} },
+        { feeType: 'FUEL', amount: quote.fuelFee, currency: quote.currency, snapshot: { percent: quote.fuelSurcharge?.percent ?? '0' } }, { feeType: 'REMOTE', amount: quote.remoteFee, currency: quote.currency, snapshot: {} }, { feeType: 'OVERWEIGHT', amount: quote.overweightFee, currency: quote.currency, snapshot: {} },
       ] } } });
       if (options.openRequest) await tx.openApiIdempotencyRecord.create({ data: { customerId, ...options.openRequest, orderId: order.id } });
       const after = wallet.balance.minus(precharge);
@@ -106,10 +110,10 @@ export class OrdersService {
   }
 
   async listForCustomer(customerId: string) {
-    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
+    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, clientReference: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), false);
     return orders.map((order) => ({
-      id: order.id, orderNo: order.orderNo, carrierTrackingNumber: this.displayTrackingNumber(order),
+      id: order.id, orderNo: order.orderNo, clientReference: order.clientReference, carrierTrackingNumber: this.displayTrackingNumber(order),
       currency: order.currency, recipientCountryCode: order.recipientCountryCode,
       prechargedAmount: order.prechargedAmount, finalReceivableAmount: order.finalReceivableAmount,
       estimatedChargeableKg: order.estimatedChargeableKg, shipmentStatus: order.shipmentStatus,
@@ -122,7 +126,7 @@ export class OrdersService {
   }
   createForAdmin(customerId: string, input: CreateOrderInput) { return this.createForCustomer(customerId, input, { allowSandbox: true }); }
   async quoteForCustomer(customerId: string, input: CreateOrderInput, allowSandbox = false, requestedServiceId?: string) {
-    const normalized = { ...input, recipientCountryCode: await this.pricing.resolveDestinationCountry(input.recipientCountryCode), boxes: this.normalizeBoxNumbers(input.boxes, 'QUOTE') };
+    const normalized = { ...input, clientReference: normalizeClientReference(input.clientReference), recipientCountryCode: await this.pricing.resolveDestinationCountry(input.recipientCountryCode), boxes: this.normalizeBoxNumbers(input.boxes, 'QUOTE') };
     this.assertBoxEstimates(normalized);
     const resolved = requestedServiceId
       ? await this.products.resolvePublicServiceRoute(requestedServiceId, normalized.recipientCountryCode)
@@ -211,7 +215,7 @@ export class OrdersService {
         const customer = await this.prisma.customer.findUnique({ where: { id: row.customerId }, include: { wallets: true } });
         if (!customer) throw new NotFoundException('客户不存在');
         if (customer.status !== CustomerStatus.NORMAL) throw new ForbiddenException('客户状态不可下单');
-        const previewOrder = { ...row.order, recipientCountryCode: await this.pricing.resolveDestinationCountry(row.order.recipientCountryCode), boxes: this.normalizeBoxNumbers(row.order.boxes, `PREVIEW-${row.rowNo}`) } as CreateOrderInput;
+        const previewOrder = { ...row.order, clientReference: normalizeClientReference(row.order.clientReference), recipientCountryCode: await this.pricing.resolveDestinationCountry(row.order.recipientCountryCode), boxes: this.normalizeBoxNumbers(row.order.boxes, `PREVIEW-${row.rowNo}`) } as CreateOrderInput;
         this.assertBoxEstimates(previewOrder);
         const resolved = await this.products.resolveOrderRoute(previewOrder.supplierId, previewOrder.recipientCountryCode, true);
         normalizeRecipientAddress(previewOrder.recipientAddress === undefined ? [previewOrder.recipientAddressLine1, previewOrder.recipientAddressLine2, previewOrder.recipientAddressLine3] : [previewOrder.recipientAddress], resolved.supplier.driverCode);
@@ -249,7 +253,7 @@ export class OrdersService {
     return results;
   }
   async listForAdmin() {
-    const orders = await this.prisma.order.findMany({ include: { customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, code: true, name: true, carrierServiceType: true, supplier: { select: { driverCode: true, environment: true, carrier: { select: { name: true } } } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
+    const orders = await this.prisma.order.findMany({ include: { feeLines: { where: { feeType: { startsWith: 'SURCHARGE_' } } }, customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, code: true, name: true, carrierServiceType: true, supplier: { select: { driverCode: true, environment: true, carrier: { select: { name: true } } } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), true);
     return orders.map((order) => ({ ...order, carrierTrackingNumber: this.displayTrackingNumber(order), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null } }));
   }

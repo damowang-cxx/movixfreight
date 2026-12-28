@@ -1,3 +1,4 @@
+import { normalizeClientReference } from '../orders/client-reference';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
@@ -116,7 +117,7 @@ export class OpenApiShipmentsService {
     const suppliedNumbers = boxes.map((box) => box.boxNo).filter((boxNo): boxNo is string => Boolean(boxNo)); if (new Set(suppliedNumbers).size !== suppliedNumbers.length) throw new BadRequestException('已填写的箱号不可重复');
     const taxWith = shipment.taxwith ?? 0; const taxNumber = shipment.tax_number?.trim() || undefined;
     if ((taxWith === 3 || taxWith === 4) && !taxNumber) throw new BadRequestException('taxwith 为 3 或 4 时必须填写 tax_number');
-    return { serviceCode: shipment.service.trim(), clientReference: shipment.client_reference?.trim() || undefined, taxWith, taxNumber, deliveryWith: shipment.deliverywith ?? '', exportWith: shipment.exportwith ?? 0, importWith: shipment.importwith ?? 0, attrs: [...new Set(shipment.attrs ?? [])], toAddress, fromAddress, recipientAddress, recipientState: toAddress.state_code || toAddress.state || undefined, destinationCountryCode, boxes, estimatedChargeableKg: boxes.reduce((sum, box) => sum + Number(box.weightKg), 0).toFixed(3) };
+    return { serviceCode: shipment.service.trim(), clientReference: normalizeClientReference(shipment.client_reference), taxWith, taxNumber, deliveryWith: shipment.deliverywith ?? '', exportWith: shipment.exportwith ?? 0, importWith: shipment.importwith ?? 0, attrs: [...new Set(shipment.attrs ?? [])], toAddress, fromAddress, recipientAddress, recipientState: toAddress.state_code || toAddress.state || undefined, destinationCountryCode, boxes, estimatedChargeableKg: boxes.reduce((sum, box) => sum + Number(box.weightKg), 0).toFixed(3) };
   }
 
   private cleanAddress(address: OpenAddressDto) { return Object.fromEntries(Object.entries(address).filter(([, value]) => value !== undefined).map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value])) as Record<string, any>; }

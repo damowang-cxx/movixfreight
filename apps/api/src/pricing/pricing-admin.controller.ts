@@ -9,11 +9,13 @@ import type { AuthPrincipal } from '../auth/auth.types';
 import { PricingService } from './pricing.service';
 
 class AdminQuoteDto { @IsString() customerId!: string; @IsString() serviceId!: string; @IsString() countryCode!: string; @IsOptional() @IsString() postcode?: string; @IsArray() @IsString({ each: true }) chargeableWeightsKg!: string[]; @IsOptional() boxes?: Array<{ lengthCm: string; widthCm: string; heightCm: string }>; }
+class SurchargeRulesDto { @IsArray() rules!: unknown[]; }
 class CountryDto { @Matches(/^[A-Za-z]{2}$/) code!: string; @IsString() chineseName!: string; }
 class CountryEnabledDto { @IsBoolean() enabled!: boolean; }
 class CostTableDto {
   @IsString() supplierId!: string; @IsString() versionNo!: string; @IsString() countriesText!: string; @IsOptional() @IsString() carrierServiceCode?: string; @IsEnum(Currency) currency!: Currency; @IsEnum(PriceVersionStatus) status!: PriceVersionStatus; @IsString() effectiveFrom!: string; @IsString() effectiveTo!: string;
   @Matches(/^\d+(\.\d{1,3})?$/) minWeightKg!: string; @IsOptional() @Matches(/^\d+(\.\d{1,3})?$/) maxWeightKg?: string; @IsInt() minBoxes!: number; @IsOptional() @IsInt() maxBoxes?: number;
+  @IsOptional() @Matches(/^\d+(\.\d{1,3})?$/) weightRoundingStepKg?: string | null;
 }
 class PriceGridDto { @IsString() pastedText!: string; }
 class ProfitRowDto { @Matches(/^[A-Za-z]{2}$/) countryCode!: string; @IsEnum(ProfitMode) mode!: ProfitMode; @Matches(/^-?\d+(\.\d{1,4})?$/) value!: string; }
@@ -25,6 +27,8 @@ class ProfitStatusDto { @IsEnum(PriceVersionStatus) status!: PriceVersionStatus;
 @Controller('admin/v1/pricing')
 export class PricingAdminController {
   constructor(private readonly pricing: PricingService) {}
+  @Get('surcharges') surcharges() { return this.pricing.surchargeServices(); }
+  @Patch('surcharges/:serviceId') saveSurcharges(@Param('serviceId') id: string, @Body() input: SurchargeRulesDto) { return this.pricing.saveSurchargeRules(id, input.rules); }
   @Get('countries') countries() { return this.pricing.countries(); }
   @Post('countries') createCountry(@Body() input: CountryDto) { return this.pricing.createCountry(input); }
   @Patch('countries/:code/enabled') setCountryEnabled(@Param('code') code: string, @Body() input: CountryEnabledDto) { return this.pricing.setCountryEnabled(code, input.enabled); }

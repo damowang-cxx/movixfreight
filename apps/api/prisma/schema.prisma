@@ -517,6 +517,8 @@ model SupplierCostVersion {
   maxWeightKg   Decimal?           @db.Decimal(12, 3)
   minBoxes      Int                @default(1)
   maxBoxes      Int?
+  /// Null keeps the existing weight calculation. Positive values round up in kg.
+  weightRoundingStepKg Decimal?    @db.Decimal(12, 3)
   carrier       CarrierChannel     @relation(fields: [carrierId], references: [id], onDelete: Restrict)
   supplier      Supplier?          @relation(fields: [supplierConnectionId], references: [id], onDelete: Restrict)
   countries     SupplierCostTableCountry[]

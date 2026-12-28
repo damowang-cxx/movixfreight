@@ -222,16 +222,66 @@ export class ProductsService {
   }
   services() { return this.prisma.service.findMany({ include: { supplier: { include: { carrier: true } }, remoteAreaTemplate: true }, orderBy: { createdAt: 'desc' } }); }
   customerServices() { return this.prisma.service.findMany({ where: { enabled: true, supplier: { enabled: true, environment: ChannelEnvironment.PRODUCTION, carrier: { enabled: true } } }, select: { id: true, code: true, name: true, currency: true, billingMethod: true, measurementMethod: true, allowsMultiPiece: true, minPieces: true, maxActualWeightKg: true }, orderBy: { createdAt: 'desc' } }); }
-  async createService(data: { code: string; name: string; supplierId: string; carrierServiceType?: string; currency: Currency; billingMethod: BillingMethod; measurementMethod: MeasurementMethod; volumetricDivisor?: string; maxActualWeightKg?: string; chargeableWeightScale?: number; allowsMultiPiece?: boolean; minPieces?: number; remoteFeeEnabled?: boolean; remoteFeeAmount?: string; remoteAreaTemplateId?: string }) {
+  async createService(data: { code: string; name: string; supplierId: string; carrierServiceType?: string; currency: Currency; billingMethod: BillingMethod; measurementMethod: MeasurementMethod; volumetricDivisor?: string | null; maxActualWeightKg?: string | null; chargeableWeightScale?: number; allowsMultiPiece?: boolean; minPieces?: number; remoteFeeEnabled?: boolean; remoteFeeAmount?: string; remoteAreaTemplateId?: string }) {
     const supplier = await this.prisma.supplier.findFirst({ where: { id: data.supplierId, enabled: true, carrier: { enabled: true } } }); if (!supplier) throw new NotFoundException('可用供应商连接不存在');
     if (supplier.driverCode === 'FEDEX_RELAY' && await this.prisma.service.count({ where: { supplierId: supplier.id, enabled: true } })) throw new ConflictException('FedEx 供应商连接只能保留一个启用的统一计价服务；请直接维护现有服务，而不要新建第二个服务');
-    if (data.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && (!data.volumetricDivisor || Number(data.volumetricDivisor) <= 0)) throw new ConflictException('实重与材积重取大时必须设置大于 0 的计抛系数');
-    const config = supplier.businessConfig as Record<string, unknown>; const modes = config.allowedServiceModes;
-    if (supplier.driverCode === 'DPD_RELAY_UK' && ((data.minPieces ?? 1) < 1 || (data.minPieces ?? 1) > 999)) throw new ConflictException('DPD 英国本土服务最小件数必须在 1–999 之间');
-    if (supplier.driverCode === 'DPD_RELAY_UK' && !data.allowsMultiPiece && (data.minPieces ?? 1) !== 1) throw new ConflictException('仅一件服务的最小件数必须为 1');
-    if (Array.isArray(modes) && !modes.includes(data.allowsMultiPiece ? 'MULTI_PIECE' : 'SINGLE_ONLY')) throw new ConflictException('该供应商接口不允许所选件数模式');
+    this.validateServiceConfiguration(data, supplier);
     // 新订单的实际承运商 serviceType 由供应商国家路由维护；该字段仅保留给历史订单和未迁移数据兼容。
     return this.prisma.service.create({ data: { ...data, minPieces: data.minPieces ?? 1, chargeableWeightScale: data.chargeableWeightScale ?? 3, remoteFeeEnabled: data.remoteFeeEnabled ?? false } });
+  }
+  async updateService(serviceId: string, data: Partial<{
+    code: string; name: string; carrierServiceType: string; currency: Currency; billingMethod: BillingMethod;
+    measurementMethod: MeasurementMethod; volumetricDivisor: string | null; maxActualWeightKg: string | null;
+    chargeableWeightScale: number; allowsMultiPiece: boolean; minPieces: number;
+  }>) {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const service = await tx.service.findUnique({ where: { id: serviceId }, include: { supplier: true } });
+        if (!service) throw new NotFoundException('服务不存在');
+        const changes = Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
+        const configuration = { ...service, ...changes };
+        this.validateServiceConfiguration(configuration, service.supplier);
+        if (configuration.currency !== service.currency) {
+          const [costTables, profits] = await Promise.all([
+            tx.supplierCostVersion.count({ where: { supplierConnectionId: service.supplierId, currency: { not: configuration.currency } } }),
+            tx.serviceProfitVersion.count({ where: { serviceId, currency: { not: configuration.currency } } }),
+          ]);
+          if (costTables || profits) throw new ConflictException('服务币种与已配置的成本表或利润表不一致，请先核对报价配置');
+        }
+        return tx.service.update({
+          where: { id: serviceId },
+          data: { ...changes, code: configuration.code.trim(), name: configuration.name.trim() },
+        });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('服务代码已存在，请使用其他代码');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('服务配置已被同时修改，请刷新后重试');
+      throw error;
+    }
+  }
+  private validateServiceConfiguration(
+    data: {
+      code: string; name: string; billingMethod: BillingMethod; volumetricDivisor?: string | Prisma.Decimal | null;
+      maxActualWeightKg?: string | Prisma.Decimal | null; chargeableWeightScale?: number; allowsMultiPiece?: boolean; minPieces?: number;
+    },
+    supplier: { driverCode: string; businessConfig: Prisma.JsonValue },
+  ) {
+    if (!data.code?.trim() || !data.name?.trim()) throw new BadRequestException('服务代码和名称不能为空');
+    const divisor = data.volumetricDivisor;
+    if (divisor != null && (!/^\d+(\.\d{1,2})?$/.test(String(divisor)) || Number(divisor) <= 0 || Number(divisor) >= 10_000_000_000)) {
+      throw new BadRequestException('计抛系数必须为大于 0 的数字，最多两位小数');
+    }
+    if (data.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && divisor == null) throw new ConflictException('实重与材积重取大时必须设置大于 0 的计抛系数');
+    const limit = data.maxActualWeightKg;
+    if (limit != null && (!/^\d+(\.\d{1,3})?$/.test(String(limit)) || Number(limit) <= 0 || Number(limit) >= 1_000_000_000)) throw new BadRequestException('最大票实重必须为大于 0 的数字，最多三位小数');
+    if (!Number.isInteger(data.chargeableWeightScale ?? 3) || (data.chargeableWeightScale ?? 3) < 0 || (data.chargeableWeightScale ?? 3) > 3) throw new BadRequestException('收费重小数位须为 0 到 3 的整数');
+    const minPieces = data.minPieces ?? 1;
+    if (!Number.isInteger(minPieces) || minPieces < 1) throw new BadRequestException('最小件数须为正整数');
+    const config = supplier.businessConfig as Record<string, unknown> | null;
+    const modes = config?.allowedServiceModes;
+    if (supplier.driverCode === 'DPD_RELAY_UK' && minPieces > 999) throw new ConflictException('DPD 英国本土服务最小件数必须在 1–999 之间');
+    if (supplier.driverCode === 'DPD_RELAY_UK' && !data.allowsMultiPiece && minPieces !== 1) throw new ConflictException('仅一件服务的最小件数必须为 1');
+    if (Array.isArray(modes) && config?.shipmentModeHandling !== 'NOT_APPLICABLE' && !modes.includes(data.allowsMultiPiece ? 'MULTI_PIECE' : 'SINGLE_ONLY')) throw new ConflictException('该供应商接口不允许所选件数模式');
   }
   async setServiceEnabled(serviceId: string, enabled: boolean) {
     const service = await this.prisma.service.findUnique({ where: { id: serviceId }, include: { supplier: { select: { id: true, driverCode: true } } } });

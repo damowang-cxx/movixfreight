@@ -1,11 +1,28 @@
+import { surchargeLabels, SurchargeDetails } from './surcharge-management';
 import { useState } from 'react';
 import { Alert, Button, Card, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
 import { errorText } from './error-dialog';
+import { prepareBillingConfirmation, summarizeBillingConfirmations, recalculateBillingOrdersSequentially, type BillingConfirmation, type BillingRecalculationItem } from './billing-batch';
 
 type BillingContext = {
   data: any;
   request: (path: string, options?: RequestInit) => Promise<Response>;
   refresh: () => Promise<void>;
+};
+
+type BatchItem = {
+  orderId: string;
+  orderNo: string;
+  trackingNumber?: string | null;
+  status: 'PREPARING' | 'READY' | 'CONFIRMING' | 'CONFIRMED' | 'FAILED';
+  error?: string;
+  confirmation?: BillingConfirmation;
+};
+type BatchReview = {
+  id: string;
+  phase: 'PREPARING' | 'REVIEW' | 'CONFIRMING' | 'DONE';
+  items: BatchItem[];
+  note: string;
 };
 
 const importsPath = '/admin/v1/billing/imports';
@@ -27,7 +44,10 @@ function statusTag(value: string, labels: Record<string, string>) {
 }
 
 function money(value: string | number | null | undefined, currency?: string) {
-  return value == null ? '—' : `${currency ?? ''} ${Number(value).toFixed(2)}`.trim();
+  if (value == null) return '—';
+  const parts = /^(-?\d+)(?:\.(\d{1,2}))?$/.exec(String(value));
+  const formatted = parts ? `${parts[1]}.${(parts[2] ?? '').padEnd(2, '0')}` : Number(value).toFixed(2);
+  return `${currency ?? ''} ${formatted}`.trim();
 }
 
 function weight(value: string | number | null | undefined) {
@@ -184,14 +204,17 @@ export function SupplierBillsManagement({ data, request, refresh }: BillingConte
           { key: 'rows', label: '运单', children: `${detail.matchedRows} 票匹配，${detail.unmatchedRows} 票留在批次` },
         ]} />
         <Select value={filter} onChange={setFilter} options={[{ value: 'ALL', label: '全部明细' }, { value: 'MATCHED', label: '已匹配或已应用' }, { value: 'UNMATCHED', label: '未应用明细' }]} className="billing-filter" />
-        <Table rowKey="id" size="small" scroll={{ x: 850 }} pagination={{ pageSize: 25, showSizeChanger: true }}
+        <Table rowKey="id" size="small" scroll={{ x: 1120 }} pagination={{ pageSize: 25, showSizeChanger: true }}
           dataSource={detail.lines.filter((item: any) => filter === 'ALL' || (filter === 'MATCHED') === ['MATCHED', 'APPLIED'].includes(item.matchStatus))}
           columns={[
             { title: 'Excel 行', dataIndex: 'lineNo' }, { title: '承运商运单号', dataIndex: 'trackingNumber' },
             { title: '系统订单', render: (_, item: any) => item.order?.orderNo ?? '—' },
             { title: '实重', dataIndex: 'supplierActualWeightKg', render: weight },
             { title: '收费重', dataIndex: 'finalChargeableWeightKg', render: weight },
-            { title: '供应商成本', render: (_, item: any) => <>{money(item.supplierFinalCost, item.currency ?? detail.currency)}{item.rawData?.source === 'fedex-xlsx' && item.supplierFinalCost != null && <div>未税</div>}</> },
+            { title: '基础运费（折后）', render: (_, item: any) => money(item.feeBreakdown?.baseFreight, item.currency ?? detail.currency) },
+            { title: '燃油费', render: (_, item: any) => money(item.feeBreakdown?.fuel, item.currency ?? detail.currency) },
+            { title: '附加费', render: (_, item: any) => money(item.feeBreakdown?.surcharges, item.currency ?? detail.currency) },
+            { title: '对账金额', render: (_, item: any) => money(item.feeBreakdown?.total ?? item.supplierFinalCost, item.currency ?? detail.currency) },
             { title: '匹配结果', render: (_, item: any) => <>{statusTag(item.matchStatus, matchLabels)}<div>{item.matchMessage}</div></> },
           ]} />
       </>}
@@ -210,6 +233,15 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const [action, setAction] = useState<'recalculate' | 'confirm' | null>(null);
   const [status, setStatus] = useState('ALL');
   const [search, setSearch] = useState('');
+  const [customerId, setCustomerId] = useState<string>();
+  const [serviceId, setServiceId] = useState<string>();
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [batch, setBatch] = useState<BatchReview | null>(null);
+  const [recalculationBatch, setRecalculationBatch] = useState<BillingRecalculationItem[] | null>(null);
+  const [recalculating, setRecalculating] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportForm] = Form.useForm();
   const [confirmForm] = Form.useForm();
   const [notice, noticeHolder] = message.useMessage();
   const finalReceivable = Form.useWatch('finalReceivableAmount', confirmForm);
@@ -218,6 +250,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const source = reconciliation?.sourceLine;
   const raw = source?.rawData;
   const fedex = raw?.source === 'fedex-xlsx';
+  const feeBreakdown = detail?.supplierFeeBreakdown;
   const quote = detail?.quote;
   const pending = reconciliation?.status === 'PENDING_FINANCE_CONFIRMATION';
   const confirmationDifference = /^\d+(\.\d{1,2})?$/.test(finalReceivable ?? '')
@@ -242,16 +275,114 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
 
   const rows = (data.reconciliations ?? []).filter((item: any) => {
     const query = search.trim().toLowerCase();
-    const hasDifference = Number(item.costDifference ?? 0) !== 0 || Number(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg)) !== 0;
+    const hasDifference = Number(item.costDifference ?? item.baseCostDifference ?? 0) !== 0 || Number(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg)) !== 0;
     return (status === 'ALL' || status === item.status || (status === 'DIFFERENCE' && hasDifference))
+      && (!customerId || item.customer?.id === customerId)
+      && (!serviceId || item.service?.id === serviceId)
       && (!query || [item.carrierTrackingNumber, item.orderNo, item.customer?.username].some((value) => String(value ?? '').toLowerCase().includes(query)));
   });
+  const filterOptions = (field: 'customer' | 'service', label: 'username' | 'name') => [
+    ...new Map<string, { value: string; label: string }>((data.reconciliations ?? [])
+      .filter((item: any) => item[field]?.id)
+      .map((item: any) => [item[field].id, { value: item[field].id, label: item[field][label] }])).values(),
+  ];
+  const confirmableRows = rows.filter((item: any) => item.status === 'PENDING_FINANCE_CONFIRMATION' && item.reconciliationId);
+  const selectedRows = confirmableRows.filter((item: any) => selectedKeys.includes(item.id));
+  const exportCustomerBill = async (values: Record<string, string>) => {
+    setExportBusy(true);
+    try {
+      if (!values.customerId && !values.startDate && !values.endDate) throw new Error('请设置日期范围或选择客户');
+      if (Boolean(values.startDate) !== Boolean(values.endDate)) throw new Error('请完整填写开始及结束日期');
+      const query = new URLSearchParams(Object.entries(values).filter(([, value]) => Boolean(value)));
+      const response = await request(`/admin/v1/billing/customer-bills/export?${query}`);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a'); link.href = url;
+      link.download = `客户账单-${values.startDate ?? '全部日期'}${values.endDate ? `至${values.endDate}` : ''}.xlsx`;
+      document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notice.success('客户账单已导出'); setExportOpen(false);
+    } catch (error) { notice.error(errorText(error)); } finally { setExportBusy(false); }
+  };
+  const recalculateSelected = async () => {
+    if (!selectedRows.length || busy || batch || recalculationBatch) return;
+    setBusy(true);
+    setRecalculating(true);
+    try {
+      const results = await recalculateBillingOrdersSequentially(selectedRows, {
+        load: async (id) => (await request(`/admin/v1/billing/reconciliation-orders/${id}`)).json(),
+        recalculate: async (id) => (await request(`${reconciliationPath}/${id}/recalculate`, { method: 'POST', body: '{}' })).json(),
+        progress: setRecalculationBatch,
+        errorMessage: errorText,
+      });
+      setSelectedKeys(results.filter((item) => item.status === 'FAILED').map((item) => item.orderId));
+      await refresh();
+      if (order?.id) await load(order.id);
+    } catch (error) { notice.error(errorText(error)); }
+    finally { setRecalculating(false); setBusy(false); }
+  };
+  const batchWorking = batch?.phase === 'PREPARING' || batch?.phase === 'CONFIRMING';
+  const readyConfirmations = (batch?.items ?? []).flatMap((item) => item.status === 'READY' && item.confirmation ? [item.confirmation] : []);
+  const batchTotals = summarizeBillingConfirmations(readyConfirmations);
+  const prepareBatch = async (entries: any[]) => {
+    if (!entries.length || batchWorking) return;
+    const items: BatchItem[] = entries.map((item) => ({
+      orderId: item.id, orderNo: item.orderNo, trackingNumber: item.carrierTrackingNumber, status: 'PREPARING',
+    }));
+    setBatch({ id: crypto.randomUUID(), phase: 'PREPARING', items: [...items], note: '' });
+    for (let index = 0; index < items.length; index++) {
+      try {
+        const current = await (await request(`/admin/v1/billing/reconciliation-orders/${items[index].orderId}`)).json();
+        items[index] = { ...items[index], status: 'READY', confirmation: prepareBillingConfirmation(current) };
+      } catch (error) {
+        items[index] = { ...items[index], status: 'FAILED', error: errorText(error) };
+      }
+      setBatch((current) => current && { ...current, items: [...items] });
+    }
+    setBatch((current) => current && { ...current, phase: 'REVIEW' });
+  };
+  const confirmBatch = async () => {
+    if (!batch || batch.phase !== 'REVIEW' || !readyConfirmations.length) return;
+    const items = [...batch.items];
+    const confirmationNote = [batch.note.trim(), `批量确认 ${batch.id}`].filter(Boolean).join('\n');
+    setBatch({ ...batch, phase: 'CONFIRMING' });
+    for (let index = 0; index < items.length; index++) {
+      const confirmation = items[index].confirmation;
+      if (items[index].status !== 'READY' || !confirmation) continue;
+      items[index] = { ...items[index], status: 'CONFIRMING' };
+      setBatch((current) => current && { ...current, items: [...items] });
+      try {
+        await request(`${reconciliationPath}/${confirmation.reconciliationId}/confirm`, {
+          method: 'POST', body: JSON.stringify({ finalReceivableAmount: confirmation.finalReceivableAmount, confirmationNote }),
+        });
+        items[index] = { ...items[index], status: 'CONFIRMED' };
+      } catch (error) {
+        // A lost response can follow a committed transaction. Read the recorded operation before reporting its result.
+        const current = await request(`/admin/v1/billing/reconciliation-orders/${confirmation.orderId}`)
+          .then((response) => response.json()).catch(() => null);
+        items[index] = current?.reconciliation?.status === 'CONFIRMED' && current.reconciliation.confirmationNote === confirmationNote
+          ? { ...items[index], status: 'CONFIRMED' }
+          : { ...items[index], status: 'FAILED', error: errorText(error) };
+      }
+      setBatch((current) => current && { ...current, items: [...items] });
+    }
+    setBatch((current) => current && { ...current, phase: 'DONE' });
+    setSelectedKeys(items.filter((item) => item.status === 'FAILED').map((item) => item.orderId));
+    try {
+      await refresh();
+      if (order?.id) await load(order.id);
+    } catch (error) { notice.error(errorText(error)); }
+  };
   const declaredActual = order?.boxes?.length ? order.boxes.reduce((sum: number, box: any) => sum + Number(box.weightKg), 0) : null;
   const comparisons = order ? [
     { key: 'actual', metric: '实重', system: weight(declaredActual), supplier: weight(order.supplierActualWeightKg), delta: difference(weightDifference(order.supplierActualWeightKg, declaredActual), weight) },
     { key: 'chargeable', metric: '收费重', system: weight(order.estimatedChargeableKg), supplier: weight(order.finalChargeableWeightKg), delta: difference(weightDifference(order.finalChargeableWeightKg, order.estimatedChargeableKg), weight) },
+    ...(detail.cost.components ?? []).map((component: any) => ({
+      key: component.key, metric: component.label, system: component.system == null ? '待补全规则' : money(component.system, detail.cost.systemCurrency),
+      supplier: money(component.supplier, source?.currency),
+      delta: difference(component.difference, (value) => money(value, source?.currency)),
+    })),
     {
-      key: 'cost', metric: '未税成本', system: money(detail.cost.system, detail.cost.systemCurrency),
+      key: 'cost', metric: fedex ? '对账合计（不含税）' : '未税成本',
+      system: detail.cost.incomplete ? '待补全规则' : money(detail.cost.system, detail.cost.systemCurrency),
       supplier: money(detail.cost.supplier, source?.currency),
       delta: difference(detail.cost.difference, (value) => money(value, source?.currency)),
     },
@@ -261,26 +392,104 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     {noticeHolder}
     <Typography.Title level={2}>订单对账</Typography.Title>
     <Space wrap className="billing-filter">
-      <Input.Search allowClear placeholder="搜索运单号、订单号或客户" value={search} onChange={(event) => setSearch(event.target.value)} />
-      <Select value={status} onChange={setStatus} options={[
+      <Input.Search allowClear placeholder="搜索运单号、订单号或客户" value={search} disabled={Boolean(batch)} onChange={(event) => { setSearch(event.target.value); setSelectedKeys([]); }} />
+      <Select aria-label="按客户筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部客户" style={{ minWidth: 160 }}
+        value={customerId} disabled={Boolean(batch)} options={filterOptions('customer', 'username')} onChange={(value) => { setCustomerId(value); setSelectedKeys([]); }} />
+      <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务" style={{ minWidth: 180 }}
+        value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
+      <Select value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
         { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待收供应商账单' },
         { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '有差异' },
         { value: 'CONFIRMED', label: '已确认' },
       ]} />
     </Space>
-    <Table rowKey="id" dataSource={rows} scroll={{ x: 840 }} pagination={{ pageSize: 15 }} columns={[
+    <Space wrap style={{ display: 'flex', marginBottom: 12 }}>
+      <Button disabled={busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => { exportForm.resetFields(); exportForm.setFieldsValue({ customerId, dateField: 'ORDER', timeZone: 'Asia/Shanghai' }); setExportOpen(true); }}>导出客户账单</Button>
+      <Button disabled={!selectedRows.length || busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => void recalculateSelected()}>批量重算（{selectedRows.length}）</Button>
+      <Button type="primary" disabled={!selectedRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedRows)}>批量确认（{selectedRows.length}）</Button>
+      <Button disabled={!confirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(confirmableRows)}>全部确认（{confirmableRows.length}）</Button>
+      <Typography.Text type="secondary">全部确认包含当前筛选结果中的所有待核对账单。</Typography.Text>
+    </Space>
+    <Typography.Paragraph type="secondary">重算采用最新配置，并按每票下单时间匹配有效价格和客户等级。重算仅保存费用结果，客户补扣或退款需会计确认。</Typography.Paragraph>
+    <Table rowKey="id" dataSource={rows} scroll={{ x: 1100 }} pagination={{ pageSize: 15 }}
+      rowSelection={{
+        fixed: true, columnWidth: 46, selectedRowKeys: selectedRows.map((item: any) => item.id), preserveSelectedRowKeys: true,
+        onChange: (keys) => setSelectedKeys(keys.map(String)),
+        getCheckboxProps: (item: any) => ({ disabled: busy || Boolean(batch) || item.status !== 'PENDING_FINANCE_CONFIRMATION' || !item.reconciliationId }),
+        selections: [
+          { key: 'filtered', text: '全选筛选结果', onSelect: () => setSelectedKeys(confirmableRows.map((item: any) => item.id)) },
+          { key: 'clear', text: '清空选择', onSelect: () => setSelectedKeys([]) },
+        ],
+      }} columns={[
       { title: '承运商运单号 / 订单号', render: (_, item: any) => <><strong>{item.carrierTrackingNumber ?? item.orderNo}</strong>{item.carrierTrackingNumber && <div>{item.orderNo}</div>}</> },
       { title: '客户', render: (_, item: any) => item.customer?.username },
       { title: '服务', render: (_, item: any) => item.service?.name },
-      { title: '收费重差', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg), weight) },
-      { title: '未税成本差', render: (_, item: any) => difference(item.costDifference, (value) => money(value, item.currency)) },
+      { title: '下单时间', dataIndex: 'createdAt', render: (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' },
+      { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg), weight) },
+      { title: '成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">待补全规则</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
       { title: '状态', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
-      { title: '操作', render: (_, item: any) => <Button size="small" loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button> },
+      { title: '操作', fixed: 'right', width: 100, render: (_, item: any) => <Button size="small" disabled={busy} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button> },
     ]} />
+    <Modal title="导出客户账单" open={exportOpen} footer={null} onCancel={() => { if (!exportBusy) setExportOpen(false); }} closable={!exportBusy} maskClosable={!exportBusy}>
+      <Typography.Paragraph type="secondary">仅导出已确认、未取消的提单。可只选日期、只选客户，或同时设置；导出范围以本窗口为准。附加费按客户实际收费项目动态增加列。</Typography.Paragraph>
+      <Form form={exportForm} layout="vertical" onFinish={exportCustomerBill}>
+        <Form.Item name="customerId" label="客户"><Select allowClear showSearch optionFilterProp="label" placeholder="全部客户" options={(data.customers ?? []).map((item: any) => ({ value: item.id, label: item.username }))} /></Form.Item>
+        <Space align="start">
+          <Form.Item name="startDate" label="开始日期"><Input type="date" /></Form.Item>
+          <Form.Item name="endDate" label="结束日期（含当天）"><Input type="date" /></Form.Item>
+        </Space>
+        <Form.Item name="dateField" label="日期筛选口径" rules={[{ required: true }]}><Select options={[{ value: 'ORDER', label: '下单时间' }, { value: 'CONFIRMED', label: '对账确认时间' }]} /></Form.Item>
+        <Form.Item name="timeZone" label="筛选及导出时间的时区" rules={[{ required: true }]}><Select options={[{ value: 'Asia/Shanghai', label: '北京时间' }, { value: 'Europe/Amsterdam', label: '荷兰时间（自动处理夏令时）' }]} /></Form.Item>
+        <Button type="primary" htmlType="submit" loading={exportBusy}>导出 Excel</Button>
+      </Form>
+    </Modal>
+    <Modal open={Boolean(recalculationBatch)} width={900} title={recalculating ? '正在批量重算' : '批量重算结果'}
+      closable={!recalculating} maskClosable={false} keyboard={!recalculating} onCancel={() => { if (!recalculating) setRecalculationBatch(null); }}
+      footer={<Button type="primary" disabled={recalculating} onClick={() => setRecalculationBatch(null)}>完成</Button>}>
+      <Typography.Paragraph>成功 {recalculationBatch?.filter((item) => item.status === 'SUCCEEDED').length ?? 0} 票，失败 {recalculationBatch?.filter((item) => item.status === 'FAILED').length ?? 0} 票。每票按原始下单时间重算，不调整客户余额；缺少数据的提单请进入详情补充后重试。</Typography.Paragraph>
+      <Table rowKey="orderId" size="small" dataSource={recalculationBatch ?? []} pagination={{ pageSize: 15 }} scroll={{ x: 700 }} columns={[
+        { title: '承运商运单号 / 订单号', render: (_, item) => item.trackingNumber ?? item.orderNo },
+        { title: '计费时间（下单时间）', dataIndex: 'asOfDate', render: (v) => v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—' },
+        { title: '重算应收', render: (_, item) => money(item.calculatedAmount, item.currency) },
+        { title: '处理结果', render: (_, item) => <><Tag color={item.status === 'SUCCEEDED' ? 'green' : item.status === 'FAILED' ? 'red' : 'blue'}>{{ PENDING: '等待中', RUNNING: '重算中', SUCCEEDED: '已重算', FAILED: '未完成' }[item.status]}</Tag>{item.error && <div>{item.error}</div>}</> },
+      ]} />
+    </Modal>
+    <Modal open={Boolean(batch)} width={960} title={batch?.phase === 'DONE' ? '批量确认结果' : '批量确认账单'}
+      closable={!batchWorking} maskClosable={false} onCancel={() => { if (!batchWorking) setBatch(null); }}
+      footer={batch?.phase === 'DONE'
+        ? <Button type="primary" onClick={() => setBatch(null)}>完成</Button>
+        : <Space><Button disabled={batchWorking} onClick={() => setBatch(null)}>返回核对</Button>
+          <Button type="primary" loading={batchWorking} disabled={batch?.phase !== 'REVIEW' || !readyConfirmations.length} onClick={() => void confirmBatch()}>
+            确认 {readyConfirmations.length} 票并调整余额
+          </Button></Space>}>
+      <Typography.Paragraph>
+        {batch?.phase === 'PREPARING' ? '正在读取每票重算应收。' : batch?.phase === 'DONE'
+          ? `已确认 ${batch.items.filter((item) => item.status === 'CONFIRMED').length} 票，未完成 ${batch.items.filter((item) => item.status === 'FAILED').length} 票。`
+          : '最终应收采用系统重算金额。确认后逐票补扣或退款。'}
+      </Typography.Paragraph>
+      {batch?.phase === 'REVIEW' && <>
+        {batchTotals.map((total) => <Typography.Paragraph key={total.currency}>
+          {total.currency} 预计补扣 {total.debit}，预计退款 {total.refund}
+        </Typography.Paragraph>)}
+        <Form.Item label="确认备注"><Input.TextArea rows={2} value={batch.note} onChange={(event) => setBatch({ ...batch, note: event.target.value })} /></Form.Item>
+      </>}
+      <Table rowKey="orderId" size="small" dataSource={batch?.items ?? []} scroll={{ x: 740 }} pagination={{ pageSize: 15 }} columns={[
+        { title: '承运商运单号 / 订单号', render: (_, item: BatchItem) => item.trackingNumber ?? item.orderNo },
+        { title: '已预扣', render: (_, item: BatchItem) => item.confirmation ? money(item.confirmation.prechargedAmount, item.confirmation.currency) : '—' },
+        { title: '最终应收', render: (_, item: BatchItem) => item.confirmation ? money(item.confirmation.finalReceivableAmount, item.confirmation.currency) : '—' },
+        { title: '补扣 / 退款', render: (_, item: BatchItem) => !item.confirmation ? '—' : item.confirmation.differenceAmount === '0.00' ? '无需调整'
+          : `${item.confirmation.differenceAmount.startsWith('-') ? '退款' : '补扣'} ${item.confirmation.currency} ${item.confirmation.differenceAmount.replace('-', '')}` },
+        { title: '处理结果', render: (_, item: BatchItem) => <>
+          <Tag color={item.status === 'CONFIRMED' ? 'green' : item.status === 'FAILED' ? 'red' : 'blue'}>{
+            { PREPARING: '读取中', READY: '待确认', CONFIRMING: '确认中', CONFIRMED: '已确认', FAILED: '未完成' }[item.status]
+          }</Tag>{item.error && <div>{item.error}</div>}
+        </> },
+      ]} />
+    </Modal>
     <Drawer width="min(900px, 100vw)" open={Boolean(detail)} title={order?.carrierTrackingNumber ?? order?.orderNo ?? '对账详情'} onClose={() => setDetail(null)}
       extra={pending && <Space>
-        <Button onClick={() => setAction('recalculate')}>重算费用</Button>
-        <Button type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldValue('finalReceivableAmount', quote?.total); setAction('confirm'); }}>会计确认</Button>
+        <Button disabled={busy} onClick={() => setAction('recalculate')}>重算费用</Button>
+        <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldValue('finalReceivableAmount', quote?.total); setAction('confirm'); }}>会计确认</Button>
       </Space>}>
       {order && <>
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
@@ -295,20 +504,66 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { title: '核对项', dataIndex: 'metric' }, { title: '系统', dataIndex: 'system', align: 'right' },
           { title: source?.batch.supplier.name ?? '供应商', dataIndex: 'supplier', align: 'right' }, { title: '供应商 − 系统', dataIndex: 'delta', align: 'right' },
         ]} />
-        <Typography.Paragraph className="billing-note" type="secondary">系统重量取下单录入实重和预估收费重。系统未税成本取按账单收费重重算的成本表合计{quote?.costVersion ? `（${quote.costVersion}）` : ''}。</Typography.Paragraph>
+        <Typography.Paragraph className="billing-note" type="secondary">系统重量取下单录入实重和预估收费重。基础运费取按账单收费重重算的成本表结果{quote?.costVersion ? `（${quote.costVersion}）` : ''}。FedEx 对账金额由折后基础运费、燃油费和附加费组成。</Typography.Paragraph>
+        {detail.cost.message && <Alert type="warning" showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
+        {quote?.weightRoundingStepKg && <Typography.Paragraph>
+          成本表按 {quote.weightRoundingStepKg} kg 向上进位，系统重算使用收费重 {quote.calculatedChargeableWeightsKg?.join(' + ')} kg。
+        </Typography.Paragraph>}
         {detail.quoteError && <Alert type="warning" showIcon message={detail.quoteError} />}
+        {quote?.surchargeItems?.length > 0 && <Card size="small" title="系统超重与尺寸附加费 · 成本及客户报价" style={{ marginBottom: 12 }}><SurchargeDetails items={quote.surchargeItems} currency={quote.currency} /></Card>}
+        {fedex && <Card size="small" title="超重与尺寸费用核对" style={{ marginBottom: 12 }}>
+          <Typography.Paragraph type="secondary">检测采用可匹配的账单实重和最终收费重；账单未提供的尺寸或每箱实重沿用下单数据。成本差额为账单减系统成本，客户补扣或退款仍由会计确认。</Typography.Paragraph>
+          <Table size="small" rowKey="code" pagination={false} dataSource={Object.entries(surchargeLabels).map(([code, name]) => {
+            const configured = quote?.surchargeSnapshot?.rules?.some((rule: any) => rule.code === code && rule.enabled);
+            const expected = quote?.surchargeItems?.find((item: any) => item.code === code);
+            const supplier = (feeBreakdown?.items ?? []).filter((item: any) => item.code === code).reduce((sum: number, item: any) => sum + Math.round(Number(item.amount) * 100), 0) / 100;
+            return { code, name, supplier, cost: configured ? expected?.cost ?? '0.00' : null, price: configured ? expected?.price ?? '0.00' : null };
+          })} columns={[
+            { title: '费用', dataIndex: 'name' },
+            { title: '系统成本', dataIndex: 'cost', render: (v) => v == null ? '未配置' : money(v, source.currency) },
+            { title: '账单成本', dataIndex: 'supplier', render: (v) => money(v, source.currency) },
+            { title: '成本差额', render: (_, item: any) => item.cost == null ? '—' : money((Math.round(item.supplier * 100) - Math.round(Number(item.cost) * 100)) / 100, source.currency) },
+            { title: '客户报价', dataIndex: 'price', render: (v) => v == null ? '未配置' : money(v, source.currency) },
+          ]} />
+        </Card>}
         {source && !fedex && <Typography.Paragraph>手工录入供应商成本 {money(source.supplierFinalCost, source.currency ?? source.batch.currency)}</Typography.Paragraph>}
-        {fedex && <Collapse items={[
-          { key: 'charges', label: `FedEx 费用 · 税额 ${money(raw.taxAmount, source.currency)} · 含税 ${money(raw.grossAmount, source.currency)}`, children:
-            <Table rowKey={(_, index) => String(index)} size="small" pagination={false} dataSource={raw.fees ?? []} columns={[
-              { title: '账单费用项', dataIndex: 'label' }, { title: '金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
+        {fedex && <>
+        <Card size="small" title="附加费明细" extra={`合计 ${money(feeBreakdown?.surcharges, source.currency)}`} style={{ marginBottom: 12 }}>
+          <Table rowKey="key" size="small" pagination={false} scroll={{ x: 650 }}
+            locale={{ emptyText: '本票账单未列出附加费' }}
+            dataSource={feeBreakdown?.items.filter((item: any) => item.category === 'SURCHARGE').map((item: any, index: number) => ({ ...item, key: `${item.labelColumn ?? item.label}-${index}` })) ?? []} columns={[
+              { title: '费用名称', dataIndex: 'name' },
+              { title: '账单原始名称', dataIndex: 'label' },
+              { title: '账单金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
+              { title: 'Excel 来源', render: (_, item: any) => item.labelColumn && item.amountColumn
+                ? `${item.labelColumn}${item.lineNo ?? ''} / ${item.amountColumn}${item.lineNo ?? ''}` : '—' },
+            ]} />
+        </Card>
+        <Collapse items={[
+          { key: 'charges', label: `基础运费与燃油明细 · 对账合计 ${money(feeBreakdown?.total ?? source.supplierFinalCost, source.currency)}`, children:
+            <Table rowKey={(_, index) => String(index)} size="small" pagination={false}
+              dataSource={feeBreakdown?.items.filter((item: any) => item.category === 'BASE' || item.category === 'FUEL') ?? []} columns={[
+              { title: '费用类别', dataIndex: 'category', render: (value) => (({ BASE: '基础运费', FUEL: '燃油费', SURCHARGE: '附加费', UNKNOWN: '待分类' } as Record<string, string>)[value] ?? value) },
+              { title: '费用名称', dataIndex: 'name' }, { title: '账单原始名称', dataIndex: 'label' },
+              { title: '金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
             ]} /> },
+          { key: 'original', label: '原始发票记录（税额仅留档）', children: <>
+            <Descriptions size="small" column={2} items={[
+              { key: 'gross', label: '原始含税金额', children: money(raw.grossAmount, source.currency) },
+              { key: 'tax', label: '排除的税额', children: money(feeBreakdown?.excludedTax ?? raw.taxAmount, source.currency) },
+            ]} />
+            <Table rowKey={(_, index) => String(index)} size="small" pagination={false} dataSource={raw.fees ?? []} columns={[
+              { title: '原始费用名称', dataIndex: 'label' },
+              { title: '原始金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
+            ]} />
+          </> },
           ...(raw.packages?.length ? [{ key: 'packages', label: `FedEx 包裹 · ${raw.packages.length} 件`, children:
             <Table rowKey="lineNo" size="small" dataSource={raw.packages} pagination={false} scroll={{ x: 480 }} columns={[
               { title: 'Excel 行', dataIndex: 'lineNo' }, { title: '包裹运单号', dataIndex: 'trackingNumber' },
               { title: '实重', dataIndex: 'actualWeightKg', render: weight }, { title: '收费重', dataIndex: 'chargeableWeightKg', render: weight },
             ]} /> }] : []),
-        ]} />}
+        ]} />
+        </>}
         <Divider orientation="left">客户结算</Divider>
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
           { key: 'precharged', label: '已预扣', children: money(order.prechargedAmount, order.currency) },
@@ -320,10 +575,9 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     </Drawer>
     <Modal open={action === 'recalculate'} destroyOnClose title="按账单收费重重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       {order && <Form key={order.id} layout="vertical" initialValues={{
-        asOfDate: String(reconciliation?.recalculations?.[0]?.asOfDate ?? order.createdAt).slice(0, 10),
         boxes: order.boxes.map((box: any) => ({ boxId: box.id, finalChargeableWeightKg: box.finalChargeableWeightKg })),
       }} onFinish={submit}>
-        <Form.Item name="asOfDate" label="计费日期" rules={[{ required: true }]}><Input type="date" /></Form.Item>
+        <Typography.Paragraph>计费时间固定为下单时间：{new Date(order.createdAt).toLocaleString('zh-CN', { hour12: false })}。按最新配置重算，原始下单费用快照保留。</Typography.Paragraph>
         {order.service.measurementMethod === 'PER_BOX' ? <Form.List name="boxes">{(fields) => fields.map((field) => <div key={field.key}>
           <Form.Item name={[field.name, 'boxId']} hidden><Input /></Form.Item>
           <Form.Item name={[field.name, 'finalChargeableWeightKg']} label={`${order.boxes[field.name]?.boxNo} · 最终收费重 kg`} rules={[{ required: true }, { pattern: /^\d+(\.\d{1,3})?$/, message: '请输入最多三位小数的重量' }]}><Input inputMode="decimal" /></Form.Item>

@@ -105,7 +105,7 @@ API Key 由管理员在客户详情创建或轮换；明文只显示一次。应
 | 结构 | 字段 | 必填/约束 |
 | --- | --- | --- |
 | `shipment` | `service`, `parcel_count`, `to_address`, `parcels` | 固定必填；服务代码由管理员提供，箱数须等于 `parcels.length`。申报币种按系统设置和线路校验，填写时只支持 EUR 或 GBP；运费扣款币种由服务决定。 |
-| `shipment` | `client_reference` | 可选且可重复；不替代系统订单号或幂等键。 |
+| `shipment` | `client_reference` | 必填，去除首尾空格后为 1–100 个字符，可重复；不替代系统订单号或幂等键。 |
 | `shipment` | `taxwith`, `tax_number`, `deliverywith`, `exportwith`, `importwith`, `attrs` | 结构分别支持 0–4、字符串、空/ddu/ddp、0–7、0–2、枚举数组；当前 FedEx/UPS 线路仅接受默认值及空税号、空 attrs。 |
 | `to_address` | `name`, `city`, `country`, `postcode`, `address_1/2/3` | 名称、城市、国家、邮编必填，至少一个地址段非空。国家为启用国家表中的中文名、ISO 两字代码或已支持英文名。 |
 | `to_address` | `tel`, `mobile` | 至少一个；同时有值时优先使用 `mobile`。 |

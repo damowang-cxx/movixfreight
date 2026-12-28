@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import type { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { AdminRole, Currency } from '@prisma/client';
 import { Type } from 'class-transformer';
@@ -37,13 +38,29 @@ class ConfirmReconciliationDto {
   @IsOptional() @IsString() confirmationNote?: string;
 }
 class RecalculationBoxDto { @IsString() boxId!: string; @Matches(/^\d+(\.\d{1,3})?$/) finalChargeableWeightKg!: string; }
-class RecalculateReconciliationDto { @IsOptional() @IsDateString() asOfDate?: string; @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => RecalculationBoxDto) boxes?: RecalculationBoxDto[]; }
+class RecalculateReconciliationDto { @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => RecalculationBoxDto) boxes?: RecalculationBoxDto[]; }
 class ConfirmCancellationRefundDto { @IsBoolean() approved!: boolean; @IsOptional() @IsString() confirmationNote?: string; }
+class CustomerBillExportDto {
+  @IsOptional() @IsString() customerId?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) startDate?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) endDate?: string;
+  @IsOptional() @IsEnum(['ORDER', 'CONFIRMED']) dateField?: 'ORDER' | 'CONFIRMED';
+  @IsOptional() @IsEnum(['Asia/Shanghai', 'Europe/Amsterdam']) timeZone?: 'Asia/Shanghai' | 'Europe/Amsterdam';
+}
 
 @RequireAdminRoles(AdminRole.SUPER_ADMIN, AdminRole.FINANCE)
 @Controller('admin/v1/billing')
 export class BillingAdminController {
   constructor(private readonly billing: BillingService) {}
+
+  @Get('customer-bills/export')
+  async exportCustomerBill(@Query() filter: CustomerBillExportDto, @Res() response: Response) {
+    const file = await this.billing.exportCustomerBill(filter);
+    response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('Content-Disposition', `attachment; filename="customer-bill.xlsx"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);
+    response.setHeader('Cache-Control', 'no-store');
+    response.send(file.content);
+  }
 
   @Get('supplier-connections')
   listSupplierConnections() { return this.billing.listSupplierConnections(); }

@@ -8,10 +8,10 @@ type ImportRow = { rowNo: number; serviceCode: string; order: Record<string, any
 type DeclarationFields = { fields?: Array<{ code: string; required: boolean }> } | null;
 type Props = { services: { code: string; name: string }[]; request: (path: string, options?: RequestInit) => Promise<Response>; onDone: () => Promise<void> };
 
-const headers = ['导入订单号', '服务代码', '收件人', '收件公司', '收件电话', '国家', '邮编', '城市', '省/州', '地址', '是否住宅地址', '预估收费重(kg)', '箱号', '长(cm)', '宽(cm)', '高(cm)', '中文品名', '英文品名', '材质', '商品净重(kg)', '原产国', 'HS编码', '数量', '单件申报货值', '申报币种'];
+const headers = ['客户参考号', '服务代码', '收件人', '收件公司', '收件电话', '国家', '邮编', '城市', '省/州', '地址', '是否住宅地址', '预估收费重(kg)', '箱号', '长(cm)', '宽(cm)', '高(cm)', '中文品名', '英文品名', '材质', '商品净重(kg)', '原产国', 'HS编码', '数量', '单件申报货值', '申报币种'];
 const declarationHeaders: Record<string, string> = { weightKg: '预估收费重(kg)', lengthCm: '长(cm)', widthCm: '宽(cm)', heightCm: '高(cm)', chineseName: '中文品名', englishName: '英文品名', material: '材质', originCountryCode: '原产国', harmonizedCode: 'HS编码', quantity: '数量', unitDeclaredValue: '单件申报货值', declaredValueCurrency: '申报币种' };
-const baseRequiredHeaders = new Set(['导入订单号', '服务代码', '收件人', '国家', '邮编', '城市', '地址', '预估收费重(kg)', '长(cm)', '宽(cm)', '高(cm)']);
-const value = (record: Record<string, unknown>, key: string) => String(record[key] ?? '').trim();
+const baseRequiredHeaders = new Set(['客户参考号', '服务代码', '收件人', '国家', '邮编', '城市', '地址', '预估收费重(kg)', '长(cm)', '宽(cm)', '高(cm)']);
+const value = (record: Record<string, unknown>, key: string) => String(record[key] ?? (key === '客户参考号' ? record['导入订单号'] : '') ?? '').trim();
 export function importTemplateHeaders(declarationFields: DeclarationFields) {
   const required = new Set([...baseRequiredHeaders, ...(declarationFields?.fields ?? []).filter((field) => field.required).map((field) => declarationHeaders[field.code]).filter((header): header is string => Boolean(header))]);
   return headers.map((header) => required.has(header) ? `${header}*` : header);
@@ -19,7 +19,7 @@ export function importTemplateHeaders(declarationFields: DeclarationFields) {
 export function normalizeImportHeaders(record: Record<string, unknown>) {
   const normalized: Record<string, unknown> = {};
   for (const [header, cell] of Object.entries(record)) {
-    const key = header.trim().replace(/^[*＊]\s*/, '').replace(/\s*[*＊]\s*$/, '').trim();
+    const key = header.trim().replace(/^[*＊]\s*/, '').replace(/\s*[*＊]\s*$/, '').trim().replace(/^导入订单号$/, '客户参考号');
     if (Object.hasOwn(normalized, key)) throw new Error(`Excel 中存在重复表头：${key}`);
     normalized[key] = cell;
   }
@@ -33,7 +33,7 @@ async function downloadTemplate(services: Props['services'], declarationFields: 
   sheet['!cols'] = headers.map((header) => ({ wch: Math.max(14, header.length * 2 + 2) }));
   XLSX.utils.book_append_sheet(workbook, sheet, '订单导入');
   const instructions = XLSX.utils.aoa_to_sheet([
-    ['填写说明', '每行一条申报货品；同一导入订单号为同一票。相同箱号的多行合并为一箱，箱号为空时每行单独生成一箱。'],
+    ['填写说明', '每行一条申报货品；同一客户参考号为同一票。相同箱号的多行合并为一箱，箱号为空时每行单独生成一箱。'],
     ['服务代码', '仅填写下方客户可用服务代码；供应商连接编号不用填写。'],
     ['国家', '填写已启用国家表中的中文名或 ISO 两位代码。'],
     ['预估收费重(kg)', '按箱填写；不同箱号可不同。同一箱号有多行货品时须一致。系统按每箱数值计价，并汇总为整票预估收费重。填写大于 0 的数字，最多保留 3 位小数。'],
@@ -57,14 +57,15 @@ export function parseRecords(records: Record<string, unknown>[]): { rows: Import
   const firstBoxes = new Map<string, Record<string, unknown>>();
   records.forEach((record, index) => {
     const rowNo = index + 2;
-    const reference = value(record, '导入订单号');
+    const reference = value(record, '客户参考号');
+    if (reference.length > 100) { errors.push({ rowNo, status: 'ERROR', error: '客户参考号不能超过 100 个字符' }); return; }
     const serviceCode = value(record, '服务代码');
-    if (!reference || !serviceCode) { errors.push({ rowNo, status: 'ERROR', error: !reference ? '缺少导入订单号' : '缺少服务代码' }); return; }
+    if (!reference || !serviceCode) { errors.push({ rowNo, status: 'ERROR', error: !reference ? '缺少客户参考号' : '缺少服务代码' }); return; }
     const previous = firstRecords.get(reference);
     const changedFields = previous ? ['服务代码', ...orderFields].filter((field) => value(record, field) !== value(previous.record, field)) : [];
     if (previous && changedFields.length) {
       const details = changedFields.slice(0, 3).map((field) => `${field}（第 ${previous.rowNo} 行：${value(previous.record, field) || '空'}；本行：${value(record, field) || '空'}）`).join('；');
-      errors.push({ rowNo, status: 'ERROR', error: `导入订单号 ${reference} 与第 ${previous.rowNo} 行不一致：${details}${changedFields.length > 3 ? `；另有 ${changedFields.length - 3} 列不同` : ''}。同一票请统一填写；若要分别下单，请使用不同的导入订单号。` }); return;
+      errors.push({ rowNo, status: 'ERROR', error: `客户参考号 ${reference} 与第 ${previous.rowNo} 行不一致：${details}${changedFields.length > 3 ? `；另有 ${changedFields.length - 3} 列不同` : ''}。同一票请统一填写；若要分别下单，请使用不同的客户参考号。` }); return;
     }
     const quantity = value(record, '数量');
     if (quantity && (!/^\d+$/.test(quantity) || Number(quantity) < 1)) { errors.push({ rowNo, status: 'ERROR', error: '数量必须为正整数' }); return; }
@@ -147,7 +148,7 @@ export function CustomerOrderImport({ services, request, onDone }: Props) {
         showImportError(parsed.errors.slice(0, 5).map((item) => `Excel 第 ${item.rowNo} 行：${item.error}`).join('\n') + (parsed.errors.length > 5 ? `\n另有 ${parsed.errors.length - 5} 处错误，请查看下方结果表。` : ''));
         return;
       }
-      if (!parsed.rows.length) throw new Error('没有可导入的订单，请检查导入订单号和服务代码');
+      if (!parsed.rows.length) throw new Error('没有可导入的订单，请检查客户参考号和服务代码');
       const payload = JSON.stringify({ sourceFileName: file.name, rows: parsed.rows });
       if (new TextEncoder().encode(payload).length > 1_800_000) throw new Error('导入内容超过 1.8 MB，请拆分文件');
       const preview = await (await request('/customer/v1/orders/import/preview', { method: 'POST', body: payload })).json() as ImportResult[];
@@ -185,7 +186,7 @@ export function CustomerOrderImport({ services, request, onDone }: Props) {
     setConfirmOpen(true);
   };
   return <div className="customer-import">
-    <Alert showIcon type="info" message="先解析预览，确认后才扣费" description="模板中每行是一条货品明细；相同导入订单号合并为一票。星号反映通用和系统设置的必填项；所选线路还可能要求额外字段；商品净重可留空。只有全部预校验通过才能提交。" />
+    <Alert showIcon type="info" message="先解析预览，确认后才扣费" description="模板中每行是一条货品明细；相同客户参考号合并为一票。星号反映通用和系统设置的必填项；所选线路还可能要求额外字段；商品净重可留空。只有全部预校验通过才能提交。" />
     {importError && <Alert showIcon type="error" message="Excel 预校验或导入未完成" description={<span style={{ whiteSpace: 'pre-wrap' }}>{importError}</span>} style={{ marginTop: 12 }} />}
     <Modal title="Excel 预校验或导入未完成" open={errorDialogOpen} zIndex={1300} okText="我知道了" onOk={() => setErrorDialogOpen(false)} onCancel={() => setErrorDialogOpen(false)} cancelButtonProps={{ style: { display: 'none' } }}><Typography.Text style={{ whiteSpace: 'pre-wrap' }}>{importError}</Typography.Text></Modal>
     <Modal title="确认批量创建订单" open={confirmOpen} zIndex={1200} okText="确认创建" cancelText="返回检查" confirmLoading={busy} okButtonProps={{ disabled: !ready }} onOk={() => { void commit(); }} onCancel={() => setConfirmOpen(false)}>本次将新建 {newOrderCount} 票订单并逐票预扣余额；已有 {alreadyCreatedCount} 票未取消订单会跳过。新订单将进入面单生成队列。余额或线路若在预览后变化，部分订单可能失败。</Modal>

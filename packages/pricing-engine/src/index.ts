@@ -12,6 +12,14 @@ export function maxChargeableWeight(estimatedWeightKg: Decimal.Value, volumetric
   return Decimal.max(new Decimal(estimatedWeightKg), new Decimal(volumetricWeightKg)).toFixed(3);
 }
 
+export function roundChargeableWeightKg(weightKg: Decimal.Value, stepKg: Decimal.Value): string {
+  const weight = new Decimal(weightKg);
+  const step = new Decimal(stepKg);
+  if (!weight.isFinite() || weight.isNegative()) throw new Error('收费重必须为非负有限数字');
+  if (!step.isFinite() || step.lessThanOrEqualTo(0) || step.decimalPlaces() > 3) throw new Error('进位单位必须大于 0，最多三位小数');
+  return weight.div(step).ceil().mul(step).toFixed(3);
+}
+
 export function calculateVolumetricWeightKg(lengthCm: Decimal.Value, widthCm: Decimal.Value, heightCm: Decimal.Value, divisor: Decimal.Value): string {
   const divisorDecimal = new Decimal(divisor);
   if (divisorDecimal.lessThanOrEqualTo(0)) throw new Error('计抛系数必须大于 0');

@@ -5,6 +5,8 @@ import { PrismaService } from '../database/prisma.service';
 import { BalanceAlertsService } from '../balance-alerts/balance-alerts.service';
 import { PricingService } from '../pricing/pricing.service';
 import { readFedExInvoice } from './fedex-invoice';
+import { fedexFeeBreakdown } from './fedex-fees';
+import { buildCustomerBill, customerBillWhere, type CustomerBillFilter } from './customer-bill-export';
 
 type ImportedRow = {
   lineNo: number;
@@ -51,6 +53,19 @@ type CreateImportInput = {
 
 @Injectable()
 export class BillingService {
+  async exportCustomerBill(filter: CustomerBillFilter) {
+    const where = customerBillWhere(filter);
+    const records = await this.prisma.orderReconciliation.findMany({ where, take: 20001,
+      orderBy: [{ order: { createdAt: 'asc' } }, { id: 'asc' }], include: {
+        order: { include: { customer: { select: { username: true } }, service: { select: { name: true } }, boxes: { orderBy: { boxNo: 'asc' } }, feeLines: true } },
+        recalculations: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 },
+      },
+    });
+    if (!records.length) throw new BadRequestException('当前筛选范围没有已确认提单');
+    if (records.length > 20000) throw new BadRequestException('单次最多导出 20000 票，请缩小日期范围或选择客户');
+    const countries = await this.prisma.country.findMany({ select: { code: true, chineseName: true } });
+    return buildCustomerBill(records, new Map(countries.map(country => [country.code, country.chineseName])), filter);
+  }
   constructor(private readonly prisma: PrismaService, private readonly balanceAlerts: BalanceAlertsService, private readonly pricing: PricingService) {}
 
   listSupplierConnections() {
@@ -73,7 +88,7 @@ export class BillingService {
       include: { supplier: { select: { code: true, name: true } }, channel: { select: { code: true, name: true } }, lines: { include: { order: { select: { id: true, orderNo: true, carrierTrackingNumber: true, feeStatus: true } }, reconciliation: true }, orderBy: { lineNo: 'asc' } } },
     });
     if (!batch) throw new NotFoundException('账单导入批次不存在');
-    return batch;
+    return { ...batch, lines: batch.lines.map((line) => ({ ...line, feeBreakdown: fedexFeeBreakdown(line.rawData) })) };
   }
 
   async uploadFedExInvoice(input: Pick<CreateImportInput, 'supplierId' | 'channelId'>, file: { originalname: string; buffer: Buffer } | undefined, createdById: string) {
@@ -236,7 +251,7 @@ export class BillingService {
       where: activeOrder,
       select: {
         id: true, orderNo: true, carrierTrackingNumber: true, currency: true, createdAt: true,
-        customer: { select: { username: true } }, service: { select: { name: true } },
+        customer: { select: { id: true, username: true } }, service: { select: { id: true, name: true } },
         estimatedChargeableKg: true, finalChargeableWeightKg: true,
         reconciliation: {
           select: {
@@ -248,13 +263,18 @@ export class BillingService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return orders.map(({ reconciliation, ...order }) => ({
-      ...order,
-      reconciliationId: reconciliation?.id,
-      status: reconciliation?.status ?? 'AWAITING_INVOICE',
-      finalAmount: reconciliation?.finalAmount,
-      costDifference: this.compareSupplierCost(reconciliation?.sourceLine, reconciliation?.recalculations[0]?.quoteSnapshot).difference,
-    }));
+    return orders.map(({ reconciliation, ...order }) => {
+      const cost = this.compareSupplierCost(reconciliation?.sourceLine, reconciliation?.recalculations[0]?.quoteSnapshot);
+      return {
+        ...order,
+        reconciliationId: reconciliation?.id,
+        status: reconciliation?.status ?? 'AWAITING_INVOICE',
+        finalAmount: reconciliation?.finalAmount,
+        costDifference: cost.difference,
+        costComparisonIncomplete: cost.incomplete,
+        baseCostDifference: cost.components?.[0]?.difference,
+      };
+    });
   }
 
   async getReconciliationOrder(orderId: string) {
@@ -276,7 +296,7 @@ export class BillingService {
     let quoteError: string | undefined;
     if (!quote && reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
       try {
-        ({ quote } = await this.quoteReviewOrder(order, order.createdAt));
+        ({ quote } = await this.quoteReviewOrder(order, order.createdAt, [], reconciliation.sourceLine.rawData));
       } catch (error) {
         if (!(error instanceof HttpException)) throw error;
         quoteError = error.message;
@@ -284,6 +304,7 @@ export class BillingService {
     }
     return {
       order: detail, reconciliation, quote, quoteError,
+      supplierFeeBreakdown: fedexFeeBreakdown(reconciliation?.sourceLine.rawData),
       cost: this.compareSupplierCost(reconciliation?.sourceLine, quote),
     };
   }
@@ -311,15 +332,15 @@ export class BillingService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
-  async recalculate(reconciliationId: string, input: { asOfDate?: string; boxes?: Array<{ boxId: string; finalChargeableWeightKg: string }> }, createdById: string) {
+  async recalculate(reconciliationId: string, input: { boxes?: Array<{ boxId: string; finalChargeableWeightKg: string }> }, createdById: string) {
     const reconciliation = await this.prisma.orderReconciliation.findUnique({
-      where: { id: reconciliationId }, include: { order: { select: reviewOrderSelect } },
+      where: { id: reconciliationId }, include: { sourceLine: { select: { rawData: true } }, order: { select: reviewOrderSelect } },
     });
     if (!reconciliation) throw new NotFoundException('对账记录不存在');
     this.ensureRecalculationAllowed(reconciliation);
-    const asOfDate = input.asOfDate ? new Date(input.asOfDate) : reconciliation.order.createdAt;
+    const asOfDate = reconciliation.order.createdAt;
     if (Number.isNaN(asOfDate.valueOf())) throw new BadRequestException('重算计费日期无效');
-    const { weights, quote } = await this.quoteReviewOrder(reconciliation.order, asOfDate, input.boxes);
+    const { weights, quote } = await this.quoteReviewOrder(reconciliation.order, asOfDate, input.boxes, reconciliation.sourceLine.rawData);
     const record = await this.prisma.$transaction(async (tx) => {
       const current = await tx.orderReconciliation.findUniqueOrThrow({
         where: { id: reconciliationId },
@@ -341,7 +362,7 @@ export class BillingService {
     if (item.status !== ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) throw new ConflictException('只有待会计确认的订单可以重算');
   }
 
-  private async quoteReviewOrder(order: ReviewOrder, asOfDate: Date, boxes: Array<{ boxId: string; finalChargeableWeightKg: string }> = []) {
+  private async quoteReviewOrder(order: ReviewOrder, asOfDate: Date, boxes: Array<{ boxId: string; finalChargeableWeightKg: string }> = [], rawData?: unknown) {
     let weights: string[];
     if (order.service.measurementMethod === MeasurementMethod.PER_BOX) {
       const supplied = new Map(boxes.map((box) => [box.boxId, box.finalChargeableWeightKg]));
@@ -356,7 +377,16 @@ export class BillingService {
       weights = [order.finalChargeableWeightKg.toString()];
     }
     if (!weights.length || weights.some((value) => new Prisma.Decimal(value).lte(0))) throw new BadRequestException('每个计费重量须大于 0 kg');
-    const quote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true });
+    const packages = ((rawData as any)?.packages ?? []) as Array<{ trackingNumber: string; actualWeightKg?: string | null }>;
+    const actualWeight = (box: ReviewOrder['boxes'][number]) => {
+      if (order.boxes.length === 1 && order.supplierActualWeightKg) return order.supplierActualWeightKg.toString();
+      const tracking = box.carrierTrackingNumber ?? box.label?.trackingNumber;
+      const matched = tracking ? packages.filter(item => item.trackingNumber === tracking) : [];
+      return matched.length === 1 && matched[0].actualWeightKg != null ? matched[0].actualWeightKg : box.weightKg.toString();
+    };
+    // Recalculation uses current configuration, dated at the original order timestamp.
+    // The original order fee snapshots remain an audit record, not a pricing override.
+    const quote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box, index) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: actualWeight(box), finalChargeableWeightKg: order.service.measurementMethod === MeasurementMethod.PER_BOX ? weights[index] : order.boxes.length === 1 ? weights[0] : box.finalChargeableWeightKg?.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true });
     if (quote.currency !== order.currency) throw new ConflictException('重算币种与订单币种不同，请核对成本表');
     return { weights, quote };
   }
@@ -365,13 +395,13 @@ export class BillingService {
     tx: Prisma.TransactionClient,
     reconciliation: { id: string; orderId: string },
     asOfDate: Date,
-    { weights, quote }: Awaited<ReturnType<BillingService['quoteReviewOrder']>>,
+    { quote }: Awaited<ReturnType<BillingService['quoteReviewOrder']>>,
     createdById: string,
   ) {
     return tx.orderPriceRecalculation.create({
       data: {
         reconciliationId: reconciliation.id, orderId: reconciliation.orderId, asOfDate,
-        calculatedAmount: quote.total, chargeableWeightsKg: weights,
+        calculatedAmount: quote.total, chargeableWeightsKg: quote.calculatedChargeableWeightsKg,
         quoteSnapshot: JSON.parse(JSON.stringify(quote)) as Prisma.InputJsonValue, createdById,
       },
     });
@@ -397,7 +427,7 @@ export class BillingService {
 
       if (this.isFedExLine(reconciliation.sourceLine.rawData) && !reconciliation.recalculations.length) {
         const asOfDate = reconciliation.order.createdAt;
-        const priced = await this.quoteReviewOrder(reconciliation.order, asOfDate).catch((error) => {
+        const priced = await this.quoteReviewOrder(reconciliation.order, asOfDate, [], reconciliation.sourceLine.rawData).catch((error) => {
           if (!(error instanceof HttpException)) throw error;
           return null;
         });
@@ -490,12 +520,32 @@ export class BillingService {
   }
 
   private compareSupplierCost(line: { rawData: Prisma.JsonValue; supplierFinalCost: Prisma.Decimal | null; currency: string | null } | undefined, quote: unknown) {
-    const priced = quote as { currency?: string; supplierTotalCost?: string } | null;
+    const priced = quote as { currency?: string; supplierTotalCost?: string; supplierBaseFreight?: string } | null;
+    const breakdown = fedexFeeBreakdown(line?.rawData);
     const supplier = line && this.isFedExLine(line.rawData) ? line.supplierFinalCost : null;
+    if (breakdown) {
+      const base = priced?.supplierBaseFreight ?? null;
+      return {
+        supplier: breakdown.total, system: null, systemCurrency: priced?.currency, difference: null,
+        incomplete: true,
+        message: breakdown.items.some((fee) => fee.category === 'UNKNOWN')
+          ? '账单存在待分类费用，请核实原始费用名称后核对。'
+          : '系统供应商燃油费、旺季及其他附加费规则待补全；超重与尺寸费用请在下方逐项核对。',
+        components: [
+          {
+            key: 'BASE', label: '基础运费（折后）', supplier: breakdown.baseFreight, system: base,
+            difference: base != null && line?.currency === priced?.currency ? new Prisma.Decimal(breakdown.baseFreight).minus(base).toFixed(2) : null,
+          },
+          { key: 'FUEL', label: '燃油费', supplier: breakdown.fuel, system: null, difference: null },
+          { key: 'SURCHARGE', label: '附加费', supplier: breakdown.surcharges, system: null, difference: null },
+        ],
+      };
+    }
     const system = priced?.supplierTotalCost ?? null;
     return {
       supplier: supplier?.toFixed(2) ?? null, system, systemCurrency: priced?.currency,
       difference: supplier && system != null && line?.currency === priced?.currency ? supplier.minus(system).toFixed(2) : null,
+      incomplete: false, message: null, components: null,
     };
   }
 

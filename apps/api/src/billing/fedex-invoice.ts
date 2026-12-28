@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { Currency, Prisma } from '@prisma/client';
 import * as XLSX from 'xlsx';
+import { summarizeFedExFees } from './fedex-fees';
 
 type Cell = string | number | boolean | null;
 type BillRow = {
@@ -117,7 +118,10 @@ export function readFedExInvoice(buffer: Buffer): { currency: Currency; rows: Bi
         const isTax = taxLabel.test(label);
         breakdownTotal = breakdownTotal.plus(amount);
         if (isTax) tax = tax.plus(amount);
-        return [{ label, amount: amount.toFixed(2), isTax }];
+        return [{
+          label, amount: amount.toFixed(2), isTax, lineNo: main.lineNo,
+          labelColumn: XLSX.utils.encode_col(column), amountColumn: XLSX.utils.encode_col(column + 1),
+        }];
       });
       Object.assign(result.rawData, { grossAmount: gross.toFixed(2), taxAmount: tax.toFixed(2), fees });
       if (!gross.eq(breakdownTotal)) throw new Error('费用明细合计与整票金额不一致');
@@ -133,7 +137,10 @@ export function readFedExInvoice(buffer: Buffer): { currency: Currency; rows: Bi
         };
       });
       result.rawData.packages = packages;
-      result.supplierFinalCost = gross.minus(tax).toFixed(2);
+      const breakdown = summarizeFedExFees(fees);
+      result.supplierFinalCost = breakdown.total;
+      const unclassified = breakdown.items.filter((fee) => fee.category === 'UNKNOWN');
+      if (unclassified.length) result.matchIssue = `Excel 第 ${main.lineNo} 行存在待分类费用：${unclassified.map((fee) => fee.label).join('、')}`;
       grossTotal = grossTotal.plus(gross);
       taxTotal = taxTotal.plus(tax);
     } catch (error) {

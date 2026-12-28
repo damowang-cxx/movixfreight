@@ -1,3 +1,4 @@
+import { ClientReference } from '../../orders/client-reference';
 import { Type } from 'class-transformer';
 import { IsArray, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Max, Min, ValidateNested } from 'class-validator';
 
@@ -46,7 +47,7 @@ export class OpenParcelDto {
 }
 
 export class OpenShipmentDto {
-  @IsOptional() @IsString() client_reference?: string;
+  @ClientReference() client_reference!: string;
   /** Public service code. Supplier connections are an internal implementation detail. */
   @IsString() service!: string;
   @Type(() => Number) @IsInt() @Min(1) parcel_count!: number;

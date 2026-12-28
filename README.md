@@ -90,6 +90,8 @@ pnpm build
 
 成本表 schema 已同步到当前本地开发库，历史成本数据已执行一次预检迁移；迁移脚本可重复执行：`pnpm --filter @movix/api prisma:migrate-cost-tables`。
 
+部署成本表收费重进位功能前，执行 `pnpm --filter @movix/api prisma:migrate-cost-weight-rounding`，然后重新生成 Prisma Client。每张成本表可设置收费重向上进位单位，例如 0.5 kg 或 1 kg；历史成本表默认为空，沿用原计价行为。
+
 构建会提示前端产物超过 500 kB 的体积告警；这不阻塞构建，但上线前应做路由级代码分割。
 
 ## 文档入口

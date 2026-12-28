@@ -1,6 +1,16 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { calculateCustomerQuote, calculateSupplierBaseFreight, calculateSupplierGridFreight, calculateSupplierPriceColumnCost, calculateSupplierVolumeFreight, calculateVolumeM3, calculateVolumetricWeightKg } from './index';
+import { calculateCustomerQuote, calculateSupplierBaseFreight, calculateSupplierGridFreight, calculateSupplierPriceColumnCost, calculateSupplierVolumeFreight, calculateVolumeM3, calculateVolumetricWeightKg, roundChargeableWeightKg } from './index';
+
+test('收费重按配置单位向上进位，精确边界保持原值', () => {
+  assert.equal(roundChargeableWeightKg('26.2', '0.5'), '26.500');
+  assert.equal(roundChargeableWeightKg('26.2', '1'), '27.000');
+  assert.equal(roundChargeableWeightKg('26.5', '0.5'), '26.500');
+  assert.equal(roundChargeableWeightKg('27', '1'), '27.000');
+  assert.equal(roundChargeableWeightKg('26.5001', '0.5'), '27.000');
+  assert.equal(roundChargeableWeightKg('0', '0.5'), '0.000');
+  for (const step of ['0', '-1', 'NaN', 'Infinity', '0.0001']) assert.throws(() => roundChargeableWeightKg('26.2', step));
+});
 
 const rate = {
   tiers: [
