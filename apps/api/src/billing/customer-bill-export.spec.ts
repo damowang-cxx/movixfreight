@@ -5,7 +5,7 @@ import { buildCustomerBill, customerBillWhere } from './customer-bill-export';
 import { BillingService } from './billing.service';
 
 function record(id = '1'): any {
-  return { status: 'CONFIRMED', confirmedAt: new Date('2026-12-28T10:00:00Z'), finalAmount: '53.00',
+  return { id, status: 'CONFIRMED', confirmedAt: new Date('2026-12-28T10:00:00Z'), finalAmount: '53.00',
     order: { orderNo: `ORD-${id}`, clientReference: '000123', carrierTrackingNumber: '000999', customer: { username: '客户A' }, service: { name: 'FedEx' }, shipmentStatus: 'GENERATED', feeStatus: 'RECONCILED', recipientCountryCode: 'ES', recipientPostcode: '00123', createdAt: new Date('2026-12-27T15:44:43Z'), supplierActualWeightKg: '10', finalChargeableWeightKg: '10', currency: 'EUR', boxes: [{ lengthCm: '40', widthCm: '30', heightCm: '30', weightKg: '10' }], feeLines: [] },
     recalculations: [{ asOfDate: new Date('2026-12-27T15:44:43Z'), quoteSnapshot: { customerBaseFreight: '10', fuelFee: '2', fuelSurcharge: { percent: '20' }, registrationFee: '1', operationFee: '0', remoteFee: '3', supplierTotalCost: '99999', supplierSecret: 'SECRET', calculatedChargeableWeightsKg: ['11'], surchargeItems: [{ code: 'AHS_WEIGHT', name: '超重', price: '37', cost: '10.80' }] } }] };
 }
@@ -53,6 +53,24 @@ test('导出筛选仅查询确认提单，客户与日期可组合，含结束�
   assert.equal(dst.order.createdAt, undefined);
   assert.equal((customerBillWhere({ customerId: 'a' }).order as any).createdAt, undefined);
   for (const filter of [{}, { startDate: '2026-01-01' }, { startDate: '2026-02-30', endDate: '2026-03-01' }, { startDate: '2026-02-02', endDate: '2026-01-01' }]) assert.throws(() => customerBillWhere(filter));
+});
+
+test('导出绑定会计确认快照，多箱重量求和，更新配置或出现其他重算记录不改变结算；调整单独列出', () => {
+  const r = record();
+  const confirmed = { ...r.recalculations[0], reconciliationId: r.id, settlementSnapshotVersion: 1, recalculationId: 'confirmed-calculation',
+    quoteSnapshot: { ...r.recalculations[0].quoteSnapshot, calculatedChargeableWeightsKg: ['27', '0.5'] } };
+  r.order.feeLines = [
+    { feeType: 'FINAL_RECEIVABLE', isFinal: true, snapshot: { ...confirmed, reconciliationId: 'another-record', quoteSnapshot: { calculatedChargeableWeightsKg: ['999'] } } },
+    { feeType: 'FINAL_RECEIVABLE', isFinal: true, snapshot: confirmed },
+  ];
+  r.recalculations[0] = { asOfDate: new Date('2030-01-01'), quoteSnapshot: { calculatedChargeableWeightsKg: ['888'], customerBaseFreight: '888', fuelFee: '99' } };
+  r.finalAmount = '50';
+  const row = sheet([r]).rows[0];
+  assert.equal(row['收费重(KG)'], 27.5); assert.equal(row['基础运费'], 10); assert.equal(row['燃油附加费'], 2);
+  assert.equal(row['超重附加费'], 37); assert.equal(row['应收调整'], -3); assert.equal(row['应收总费用'], 50);
+  assert.equal(row['计费时间'], row['下单时间']);
+  confirmed.quoteSnapshot.calculatedChargeableWeightsKg = ['NaN'];
+  assert.throws(() => sheet([r]), /结算快照缺少有效收费重/);
 });
 
 test('导出不调用报价或写入账务，无符合条件记录时提示，查询有上限', async () => {

@@ -38,12 +38,12 @@ function confirmationFixture(baseCost = '8.99') {
   const ledgers: any[] = []; const saved: any[] = [];
   const tx: any = {
     orderReconciliation: { findUnique: async () => record, update: async ({ data }: any) => Object.assign(record, data) },
-    orderPriceRecalculation: { create: async ({ data }: any) => { saved.push(data); return data; } },
+    orderPriceRecalculation: { create: async ({ data }: any) => { const result = { id: `recalc-${saved.length}`, ...data }; saved.push(result); return result; } },
     customerWallet: { update: async ({ data }: any) => Object.assign(wallet, data) },
     walletLedger: { create: async ({ data }: any) => ledgers.push(data) }, customer: { update: async () => ({}) }, order: { update: async ({ data }: any) => Object.assign(order, data) },
   };
   const service = new BillingService({ $transaction: async (run: any) => run(tx) } as any, { evaluateInTransaction: async () => {} } as any, { quote: async () => ({ ...quote, supplierBaseFreight: baseCost }) } as any);
-  return { service, record, ledgers, wallet, saved };
+  return { service, record, order, ledgers, wallet, saved };
 }
 
 test('确认时重新计算后补费用，过期金额拒绝；成功只补扣差额一次且保存最终分项供导出', async () => {
@@ -53,8 +53,31 @@ test('确认时重新计算后补费用，过期金额拒绝；成功只补扣�
   await f.service.confirmReconciliation('r', { finalReceivableAmount: '17.46', expectedCalculatedAmount: '17.46' }, 'finance');
   assert.equal(f.ledgers.length, 1); assert.equal(f.ledgers[0].amount.toFixed(2), '-5.40'); assert.equal(f.wallet.balance.toFixed(2), '94.60');
   assert.equal(f.saved[0].quoteSnapshot.fuelFee, '3.07'); assert.equal(f.saved[0].quoteSnapshot.surchargeItems[0].name, '旺季附加费');
+  const finalLine = f.order.feeLines.create;
+  assert.equal(finalLine.snapshot.settlementSnapshotVersion, 1);
+  assert.equal(finalLine.snapshot.recalculationId, f.saved[0].id);
+  assert.deepEqual(finalLine.snapshot.quoteSnapshot.calculatedChargeableWeightsKg, ['27.000']);
+  assert.equal(finalLine.amount.toFixed(2), '17.46');
   await assert.rejects(f.service.confirmReconciliation('r', { finalReceivableAmount: '17.46', expectedCalculatedAmount: '17.46' }, 'finance'), /已处理/);
   assert.equal(f.ledgers.length, 1);
+});
+
+test('会计手工调价必须备注；退款、零差额和最终分项快照与确认金额一致', async () => {
+  const f = confirmationFixture();
+  await assert.rejects(f.service.confirmReconciliation('r', { finalReceivableAmount: '10.00', expectedCalculatedAmount: '17.46' }, 'finance'), /确认备注/);
+  assert.equal(f.saved.length, 0); assert.equal(f.ledgers.length, 0);
+  await f.service.confirmReconciliation('r', { finalReceivableAmount: '10.00', expectedCalculatedAmount: '17.46', confirmationNote: '核实后减免' }, 'finance');
+  assert.equal(f.ledgers[0].type, 'RECONCILIATION_REFUND');
+  assert.equal(f.ledgers[0].amount.toFixed(2), '2.06'); assert.equal(f.wallet.balance.toFixed(2), '102.06');
+  assert.equal(f.record.finalAmount.toFixed(2), '10.00');
+  assert.equal(f.order.feeLines.create.snapshot.quoteSnapshot.total, '17.46');
+  assert.equal(f.order.feeLines.create.snapshot.confirmationNote, '核实后减免');
+  const zero = confirmationFixture(); zero.record.prechargedAmount = new Prisma.Decimal('17.46');
+  await zero.service.confirmReconciliation('r', { finalReceivableAmount: '17.46', expectedCalculatedAmount: '17.46' }, 'finance');
+  assert.equal(zero.ledgers.length, 0); assert.equal(zero.wallet.balance.toFixed(2), '100.00');
+  for (const amount of ['-1', '1.001', 'NaN', 'Infinity']) {
+    await assert.rejects(confirmationFixture().service.confirmReconciliation('r', { finalReceivableAmount: amount, expectedCalculatedAmount: '17.46' }, 'finance'), /非负金额/);
+  }
 });
 
 test('异常必须明确确认，绕过前端或仅确认正常时服务端仍阻止异常扣款', async () => {

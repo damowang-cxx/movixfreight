@@ -428,13 +428,14 @@ export class BillingService {
 
   async confirmReconciliation(reconciliationId: string, input: { finalReceivableAmount: string; confirmationNote?: string; expectedCalculatedAmount?: string; acknowledgeBaseCostAnomaly?: boolean }, confirmedById: string) {
     const finalAmount = new Prisma.Decimal(input.finalReceivableAmount);
+    if (!finalAmount.isFinite() || finalAmount.lt(0) || finalAmount.decimalPlaces() > 2) throw new BadRequestException('最终应收必须为非负金额，最多两位小数');
     return this.prisma.$transaction(async (tx) => {
       const reconciliation = await tx.orderReconciliation.findUnique({
         where: { id: reconciliationId },
         include: {
           order: { select: { ...reviewOrderSelect, customer: { include: { wallets: true } } } },
           sourceLine: { select: { rawData: true } },
-          recalculations: { select: { id: true }, take: 1 },
+          recalculations: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, quoteSnapshot: true, asOfDate: true }, take: 1 },
         },
       });
       if (!reconciliation) throw new NotFoundException('对账记录不存在');
@@ -444,12 +445,15 @@ export class BillingService {
       const wallet = reconciliation.order.customer.wallets.find((item) => item.currency === reconciliation.currency);
       if (!wallet) throw new NotFoundException('客户对应币种的钱包不存在');
 
+      let confirmedCalculation = reconciliation.recalculations[0];
       if (this.isFedExLine(reconciliation.sourceLine.rawData)) {
         const priced = await this.quoteReviewOrder(reconciliation.order, reconciliation.order.createdAt, [], reconciliation.sourceLine.rawData);
         if (input.expectedCalculatedAmount == null || !new Prisma.Decimal(input.expectedCalculatedAmount).eq(priced.quote.total)) throw new ConflictException('应收金额已更新，请刷新账单后重新确认');
+        if (reconciliationChargeableWeight(priced.quote) == null) throw new ConflictException('缺少有效重算收费重，不能确认账单');
+        if (!finalAmount.eq(priced.quote.total) && !input.confirmationNote?.trim()) throw new BadRequestException('手工调整最终应收时，请填写确认备注说明调整原因');
         const review = baseFreightReview(reconciliation.sourceLine.rawData, reconciliation.currency, priced.quote);
         if (review.anomaly && !input.acknowledgeBaseCostAnomaly) throw new ConflictException('基础运费存在异常，需会计明确确认后继续');
-        await this.saveRecalculation(tx, reconciliation, reconciliation.order.createdAt, priced, confirmedById);
+        confirmedCalculation = await this.saveRecalculation(tx, reconciliation, reconciliation.order.createdAt, priced, confirmedById);
       }
 
       const difference = finalAmount.minus(reconciliation.prechargedAmount);
@@ -481,7 +485,11 @@ export class BillingService {
         data: {
           finalReceivableAmount: finalAmount,
           feeStatus: FeeStatus.RECONCILED,
-          feeLines: { create: { feeType: 'FINAL_RECEIVABLE', amount: finalAmount, currency: reconciliation.currency, isFinal: true, snapshot: { reconciliationId, confirmationNote: input.confirmationNote ?? null } } },
+          feeLines: { create: { feeType: 'FINAL_RECEIVABLE', amount: finalAmount, currency: reconciliation.currency, isFinal: true, snapshot: {
+            reconciliationId, confirmationNote: input.confirmationNote?.trim() || null,
+            ...(confirmedCalculation?.quoteSnapshot ? { settlementSnapshotVersion: 1, recalculationId: confirmedCalculation.id,
+              asOfDate: confirmedCalculation.asOfDate.toISOString(), quoteSnapshot: confirmedCalculation.quoteSnapshot } : {}),
+          } } },
         },
       });
       const updated = await tx.orderReconciliation.update({
@@ -538,7 +546,7 @@ export class BillingService {
   }
 
   private compareSupplierCost(line: { rawData: Prisma.JsonValue; supplierFinalCost: Prisma.Decimal | null; currency: string | null } | undefined, quote: unknown) {
-    const priced = quote as { currency?: string; supplierTotalCost?: string; supplierBaseFreight?: string } | null;
+    const priced = quote as { currency?: string; supplierTotalCost?: string; supplierBaseFreight?: string; fuelFee?: string } | null;
     const breakdown = fedexFeeBreakdown(line?.rawData);
     const baseReview = baseFreightReview(line?.rawData, line?.currency, priced);
     const supplier = line && this.isFedExLine(line.rawData) ? line.supplierFinalCost : null;
@@ -555,7 +563,7 @@ export class BillingService {
             key: 'BASE', label: '基础运费（折后）', supplier: breakdown.baseFreight, system: base,
             difference: base != null && line?.currency === priced?.currency ? new Prisma.Decimal(breakdown.baseFreight).minus(base).toFixed(2) : null,
           },
-          { key: 'FUEL', label: '燃油费', supplier: breakdown.fuel, system: null, difference: null },
+          { key: 'FUEL', label: '燃油费', supplier: breakdown.fuel, system: priced?.fuelFee ?? null, difference: null },
           { key: 'SURCHARGE', label: '附加费', supplier: breakdown.surcharges, system: null, difference: null },
         ],
       };
