@@ -75,7 +75,7 @@ export function routeFieldSchema(driverCode: string, customsMode: string, fieldC
     addressLineLimit: driverCode === 'UPS_OFFICIAL' ? 35 : driverCode === 'DPD_RELAY_UK' ? 30 : 20,
     shipmentOptions: options,
     customsMode,
-    declarationRequired: commodityRequired ? ['englishName', 'harmonizedCode', 'quantity', 'unitDeclaredValue', 'declaredValueCurrency'] : driverCode === 'DPD_RELAY_UK' ? ['englishName', 'quantity', 'unitDeclaredValue', 'declaredValueCurrency'] : driverCode === 'UPS_OFFICIAL' ? ['englishName'] : [],
+    declarationRequired: commodityRequired ? ['englishName', 'harmonizedCode', 'quantity', 'unitDeclaredValue', 'declaredValueCurrency'] : driverCode === 'DPD_RELAY_UK' ? ['englishName', 'quantity', 'unitDeclaredValue', 'declaredValueCurrency'] : driverCode === 'NEXTSLS_DPD_UK' ? ['chineseName', 'englishName'] : driverCode === 'UPS_OFFICIAL' ? ['englishName'] : [],
     carrierRules: preset ? {
       serviceTypeLocked: preset.carrierServiceType,
       packageMaxWeightKg: preset.packageMaxWeightKg ?? null,
@@ -96,6 +96,18 @@ export function routeFieldSchema(driverCode: string, customsMode: string, fieldC
 }
 
 export const connectorDrivers: ConnectorDriverDefinition[] = [
+  {
+    code: 'NEXTSLS_DPD_UK', name: 'DPD 英国本土（新智慧 TMS）', carrierCodes: ['DPD'],
+    description: '单一客户服务，按英国收件邮编在新智慧 TMS 的 001/002 间选择。',
+    allowedCountryCodes: ['GB'],
+    capabilities: { autoCreate: true, cancel: true, addressLineLimit: 20, perBoxLabels: true },
+    serviceModeField: 'allowedServiceModes',
+    businessFields: [
+      { key: 'allowedServiceModes', label: '服务可选件数模式', type: 'MULTI_SELECT', defaultValue: ['SINGLE_ONLY', 'MULTI_PIECE'], options: [{ value: 'SINGLE_ONLY', label: '仅一件' }, { value: 'MULTI_PIECE', label: '支持多件' }] },
+      { key: 'postcodeOverrides', label: '邮编覆盖规则（每行如 002 AB31-38 或 001 AB31）', type: 'TEXT', defaultValue: '' },
+      { key: 'actualDataSource', label: '实际数据来源', type: 'SELECT', defaultValue: ActualDataSource.BILL_EXCEL_IMPORT, options: [{ value: ActualDataSource.BILL_EXCEL_IMPORT, label: '供应商账单导入' }] },
+    ],
+  },
   {
     code: 'DPD_RELAY_UK', name: 'DPD 英国本土（渠道商接口）', carrierCodes: ['DPD'],
     description: '通过渠道商 Awbentry 接口创建英国本土单件或多件运单；需配置账号、DPD 服务代码和固定英国发件仓。',

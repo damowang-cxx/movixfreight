@@ -3,11 +3,12 @@ import { PrismaService } from '../database/prisma.service';
 import { FedexValidationService } from './fedex-validation.service';
 import { UpsShipmentService } from './ups-shipment.service';
 import { DpdShipmentService } from './dpd-shipment.service';
+import { NextslsDpdShipmentService } from './nextsls-dpd-shipment.service';
 import { getConnectorDriver } from '../connectors/connector-drivers.registry';
 
 @Injectable()
 export class ShipmentOperationsService {
-  constructor(private readonly prisma: PrismaService, private readonly fedex: FedexValidationService, private readonly ups: UpsShipmentService, private readonly dpd?: DpdShipmentService) {}
+  constructor(private readonly prisma: PrismaService, private readonly fedex: FedexValidationService, private readonly ups: UpsShipmentService, private readonly dpd?: DpdShipmentService, private readonly nextsls?: NextslsDpdShipmentService) {}
   private async handler(id: string, operation: 'autoCreate' | 'cancel') {
     const order = await this.prisma.order.findUnique({ where: { id }, include: { service: { include: { supplier: true } } } });
     if (!order) throw new NotFoundException('订单不存在');
@@ -17,8 +18,10 @@ export class ShipmentOperationsService {
     if (supplier.driverCode === 'UPS_OFFICIAL') return this.ups;
     if (supplier.driverCode === 'FEDEX_RELAY') return this.fedex;
     if (supplier.driverCode === 'DPD_RELAY_UK' && this.dpd) return this.dpd;
+    if (supplier.driverCode === 'NEXTSLS_DPD_UK' && this.nextsls) return this.nextsls;
     throw new ConflictException('此驱动尚未注册操作执行器');
   }
   async create(id: string, onStage?: (stage: 'VALIDATING' | 'CREATING') => Promise<void>) { return (await this.handler(id, 'autoCreate')).create(id, onStage); }
+  async pollLabels(id: string) { return this.nextsls!.pollLabels(id); }
   async cancel(id: string, operatorId?: string) { return (await this.handler(id, 'cancel')).cancel(id, operatorId); }
 }

@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "db:generate": "pnpm --filter @movix/api prisma:generate",
     "db:migrate": "pnpm --filter @movix/api prisma:migrate",
+    "db:migrate:nextsls-dpd": "pnpm --filter @movix/api prisma:migrate-nextsls-dpd",
     "dpd:test": "pnpm --filter @movix/api dpd:test"
   },
   "devDependencies": {

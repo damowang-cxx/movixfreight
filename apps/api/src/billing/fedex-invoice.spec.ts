@@ -1,0 +1,45 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import * as XLSX from 'xlsx';
+import { readFedExInvoice } from './fedex-invoice';
+
+function workbook(mainAmount = '12.10', invoiceTaxes = '2.10', duplicate = false) {
+  const headers = [
+    'FedEx Invoice Number', 'Bill to Currency', 'Original Amount Due', 'Total Taxes',
+    'Air Waybill Number', 'Master Air Waybill Number', 'MPS Package Tracking ID', 'Pieces',
+    'Actual Weight', 'Actual Weight Units', 'Rated Weight Amount', 'Rated Weight Units',
+    'Air Waybill Total Amount', 'Air Waybill Charge Label', 'Air Waybill Charge Amount',
+    'Air Waybill Charge Label', 'Air Waybill Charge Amount', 'Air Waybill Charge Label', 'Air Waybill Charge Amount',
+  ];
+  const parent = ['INV-TEST', 'EUR', '12.10', invoiceTaxes, '00001234', '00001234', '', 2, 8, 'K', 12, 'K', mainAmount,
+    'Transportation', '15.00', 'Discount', '-5.00', 'Nederland BTW 21.%', '2.10'];
+  const result = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(result, XLSX.utils.aoa_to_sheet([
+    headers, parent,
+    ['INV-TEST', '', '', '', '00001234', '00001234', '00001234', '', 5, 'kgs', 6, 'kgs'],
+    ['INV-TEST', '', '', '', '00001234', '00001234', '00001235', '', '', '', 6, 'kgs'],
+    ...(duplicate ? [parent] : []),
+  ]), 'Data');
+  return XLSX.write(result, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+}
+
+test('FedEx 多件货按主运单归票并保留包裹，未税成本扣除税额', () => {
+  const { currency, rows } = readFedExInvoice(workbook());
+  assert.equal(currency, 'EUR');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.trackingNumber, '00001234');
+  assert.equal(rows[0]!.supplierActualWeightKg, '8.000');
+  assert.equal(rows[0]!.finalChargeableWeightKg, '12.000');
+  assert.equal(rows[0]!.supplierFinalCost, '10.00');
+  assert.equal(rows[0]!.rawData.grossAmount, '12.10');
+  assert.deepEqual(rows[0]!.rawData.packages, [
+    { lineNo: 3, trackingNumber: '00001234', actualWeightKg: '5.000', chargeableWeightKg: '6.000' },
+    { lineNo: 4, trackingNumber: '00001235', actualWeightKg: null, chargeableWeightKg: '6.000' },
+  ]);
+});
+
+test('FedEx 主行重复或费用加总冲突时保留待核对明细，发票税额异常时拒绝导入', () => {
+  assert.match(readFedExInvoice(workbook('12.10', '2.10', true)).rows[0]!.matchIssue!, /多条账单主行/);
+  assert.match(readFedExInvoice(workbook('12.20')).rows[0]!.matchIssue!, /明细合计与整票金额不一致/);
+  assert.throws(() => readFedExInvoice(workbook('12.10', '2.11')), /Total Taxes 与明细合计不一致/);
+});

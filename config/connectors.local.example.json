@@ -102,6 +102,24 @@
       }
     }
   },
+  "nextslsDpd": {
+    "profiles": {
+      "NEXTSLS_DPD_UK_01": {
+        "enabled": false,
+        "environment": "production",
+        "baseUrl": "https://dfscom.nextsls.com",
+        "token": "填写供应商 API token",
+        "shipper": {
+          "name": "填写英国发件人",
+          "company": "",
+          "telephone": "",
+          "address1": "填写英国发件地址",
+          "city": "填写英国城市",
+          "postcode": "填写英国邮编"
+        }
+      }
+    }
+  },
   "dhl": {
     "enabled": false,
     "environment": "sandbox",

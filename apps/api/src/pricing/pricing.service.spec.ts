@@ -79,3 +79,21 @@ test('多箱按票计重汇总体积重后与整票重量取大值，仍按实�
   const final = await pricing.quote('customer1', 'service1', 'NL', ['2'], '1012JS', boxes, { useProvidedChargeableWeights: true });
   assert.equal(final.total, '7.00');
 });
+
+test('新智慧 DPD 普通与偏远邮编选择不同的 001/002 成本版本', async () => {
+  const d = (n: number) => new Prisma.Decimal(n);
+  const selected: string[] = [];
+  const pricing = new PricingService({
+    country: { createMany: async () => ({}), findFirst: async () => ({ code: 'GB' }) },
+    service: { findUnique: async () => ({ enabled: true, supplierId: 'NEXTSLS1', code: 'DPD_UK', billingMethod: 'WEIGHT', measurementMethod: 'PER_SHIPMENT', supplier: { enabled: true, driverCode: 'NEXTSLS_DPD_UK', businessConfig: {}, carrier: { enabled: true, fuelSurcharges: [] } } }) },
+    supplierCostVersion: { findMany: async ({ where }: any) => { selected.push(where.carrierServiceCode); return [{ versionNo: `cost-${where.carrierServiceCode}`, carrierServiceCode: where.carrierServiceCode, currency: 'GBP', minWeightKg: d(0), maxWeightKg: d(10), minBoxes: 1, maxBoxes: 10, rows: [{ countryCode: 'GB', postcodeRuleType: 'DEFAULT', postcodeRuleStart: '', minimumPerBox: d(0), minimumPerShipment: d(0), registrationFee: d(0), operationFeePerKg: d(0), tiers: [{ minKg: d(0), maxKg: d(10), fixedAmount: d(where.carrierServiceCode === '002' ? 8 : 5), billingUnit: 'PER_SHIPMENT' }] }] }]; } },
+  } as any);
+  (pricing as any).resolveProfitVersion = async () => ({ version: { versionNo: 'profit1', id: 'p1', scope: 'DEFAULT' }, row: { countryCode: 'GB', mode: 'FIXED_AMOUNT', value: d(0) } });
+  const ordinary = await pricing.quote('customer1', 'service1', 'GB', ['1'], 'SW1A 1AA');
+  const remote = await pricing.quote('customer1', 'service1', 'GB', ['1'], 'BT1 1AA');
+  assert.deepEqual(selected, ['001', '002']);
+  assert.equal(ordinary.costVersion, 'cost-001');
+  assert.equal(remote.costVersion, 'cost-002');
+  assert.equal(ordinary.total, '5.00');
+  assert.equal(remote.total, '8.00');
+});

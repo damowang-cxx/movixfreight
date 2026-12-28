@@ -8,6 +8,9 @@ import { UpsOfficialConfig } from '../connectors/ups-official.config';
 import { UpsOfficialConnector, UpsRequestError } from '../connectors/ups-official.connector';
 import { DpdRelayConfig } from '../connectors/dpd-relay.config';
 import { DpdRelayConnector, DpdRequestError } from '../connectors/dpd-relay.connector';
+import { NextslsDpdConfig } from '../connectors/nextsls-dpd.config';
+import { NextslsDpdConnector, NextslsRequestError } from '../connectors/nextsls-dpd.connector';
+import { mapNextslsDpdTracking } from '../connectors/nextsls-dpd.tracking';
 import { mapDpdTrack } from '../connectors/dpd-relay.tracking';
 import { mapFedexTrack, mapUpsTrack, type TrackingResult, type TrackingStatus } from './tracking.mapper';
 import { trackingWeightProbe, weightProbeConfig } from './tracking-weight-probe';
@@ -52,6 +55,8 @@ export class TrackingService {
     private readonly ups: UpsOfficialConnector,
     private readonly dpdConfig?: DpdRelayConfig,
     private readonly dpd?: DpdRelayConnector,
+    private readonly nextslsConfig?: NextslsDpdConfig,
+    private readonly nextsls?: NextslsDpdConnector,
   ) {}
 
   async listSummaries(orderIds: string[], admin: boolean) {
@@ -114,7 +119,7 @@ export class TrackingService {
     const order = await this.prisma.order.findUnique({ where: { id: orderId }, include: { service: { include: { supplier: true } }, boxes: true, labels: { select: { boxId: true, trackingNumber: true } } } });
     if (!order || !ORDER_ACTIVE.includes(order.shipmentStatus as any)) return;
     const driver = (order.supplierRouteSnapshot as any)?.driverCode ?? order.service.supplier.driverCode;
-    if (!['UPS_OFFICIAL', 'FEDEX_RELAY', 'DPD_RELAY_UK'].includes(driver)) return;
+    if (!['UPS_OFFICIAL', 'FEDEX_RELAY', 'DPD_RELAY_UK', 'NEXTSLS_DPD_UK'].includes(driver)) return;
     const targets = new Map<string, string | null>();
     if (driver === 'DPD_RELAY_UK') {
       if (order.carrierTrackingNumber) targets.set(order.carrierTrackingNumber, null);
@@ -165,6 +170,11 @@ export class TrackingService {
         if (snapshot?.accountFingerprint !== this.dpdConfig.accountFingerprint(profile)) throw new Error('DPD 原账号或发件仓已改变');
         rawResponse = (await this.dpd.track(profile, row.trackingNumber)).body;
         result = mapDpdTrack(rawResponse, row.trackingNumber);
+      } else if (row.driverCode === 'NEXTSLS_DPD_UK' && this.nextslsConfig && this.nextsls) {
+        const profile = this.nextslsConfig.connection(supplier.code, supplier.environment);
+        if (snapshot?.accountFingerprint !== this.nextslsConfig.accountFingerprint(profile)) throw new Error('新智慧 DPD 原账号或发件仓已改变');
+        rawResponse = (await this.nextsls.post(profile, 'get_tracking', { shipment: { client_reference: row.order.orderNo, tracking_number: row.trackingNumber, language: 'en' } })).body;
+        result = mapNextslsDpdTracking(rawResponse, row.trackingNumber);
       } else throw new Error('当前供应商驱动未实现轨迹查询');
       const status = result.status === 'UNKNOWN' && !result.events.length ? 'LABEL_CREATED' : result.status;
       const nextMinutes = status === 'LABEL_CREATED' ? 120 : status === 'EXCEPTION' ? 120 : 60;
@@ -183,7 +193,7 @@ export class TrackingService {
       const upstream = row.driverCode === 'FEDEX_RELAY' ? fedexTrackFailure(error) : null;
       const technicalError = upstream ? `FedEx 查件 HTTP ${upstream.status}${upstream.details ? `：${JSON.stringify(upstream.details)}` : ''}`.slice(0, 500) : error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '[URL]').slice(0, 500) : '未知轨迹查询错误';
       await this.prisma.shipmentTracking.update({ where: { id }, data: { syncStatus: 'ERROR', publicMessage: '轨迹暂时无法更新，已保留上次结果，系统稍后重试', technicalError, failureCount: count, claimedAt: null, nextSyncAt: new Date(Date.now() + delay * 60_000) } });
-      await this.prisma.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'FAILED', httpStatus: upstream?.status ?? (error instanceof UpsRequestError || error instanceof DpdRequestError ? error.upstreamStatus : null), requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: upstream ? { upstreamErrors: upstream.details as Prisma.InputJsonValue } : undefined, errorMessage: technicalError } });
+      await this.prisma.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'FAILED', httpStatus: upstream?.status ?? (error instanceof UpsRequestError || error instanceof DpdRequestError ? error.upstreamStatus : error instanceof NextslsRequestError ? error.status : null), requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: upstream ? { upstreamErrors: upstream.details as Prisma.InputJsonValue } : undefined, errorMessage: technicalError } });
     }
   }
 }

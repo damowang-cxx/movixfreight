@@ -1,9 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { ActualDataSource, CancellationRefundStatus, CustomerStatus, FeeStatus, MeasurementMethod, Prisma, ReconciliationStatus, ShipmentStatus, SupplierBillImportStatus, SupplierBillMatchStatus, WalletLedgerType } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
 import { BalanceAlertsService } from '../balance-alerts/balance-alerts.service';
 import { PricingService } from '../pricing/pricing.service';
+import { readFedExInvoice } from './fedex-invoice';
 
 type ImportedRow = {
   lineNo: number;
@@ -12,8 +13,31 @@ type ImportedRow = {
   finalChargeableWeightKg?: string;
   supplierFinalCost?: string;
   currency?: 'EUR' | 'GBP';
+  matchIssue?: string;
   rawData: Record<string, unknown>;
 };
+
+const orderMatchSelect = {
+  id: true, carrierTrackingNumber: true, shipmentStatus: true, feeStatus: true, currency: true,
+  service: { select: { supplierId: true, supplier: { select: { carrierId: true, driverCode: true } } } },
+  reconciliation: { select: { id: true } },
+} satisfies Prisma.OrderSelect;
+type MatchOrder = Prisma.OrderGetPayload<{ select: typeof orderMatchSelect }>;
+const activeOrder = { shipmentStatus: { not: ShipmentStatus.CANCELLED }, feeStatus: { not: FeeStatus.REFUNDED } } satisfies Prisma.OrderWhereInput;
+const boxSelect = {
+  id: true, boxNo: true, weightKg: true, lengthCm: true, widthCm: true, heightCm: true,
+  carrierTrackingNumber: true, finalChargeableWeightKg: true, label: { select: { trackingNumber: true } },
+} satisfies Prisma.OrderBoxSelect;
+const reviewOrderSelect = {
+  id: true, orderNo: true, carrierTrackingNumber: true, createdAt: true, currency: true,
+  shipmentStatus: true, feeStatus: true, prechargedAmount: true, estimatedChargeableKg: true,
+  supplierActualWeightKg: true, finalChargeableWeightKg: true, supplierFinalCost: true,
+  customerId: true, serviceId: true, recipientCountryCode: true, recipientPostcode: true,
+  customer: { select: { customerNo: true, username: true } },
+  service: { select: { name: true, measurementMethod: true } },
+  boxes: { select: boxSelect, orderBy: { boxNo: 'asc' } },
+} satisfies Prisma.OrderSelect;
+type ReviewOrder = Prisma.OrderGetPayload<{ select: typeof reviewOrderSelect }>;
 
 type CreateImportInput = {
   supplierId: string;
@@ -28,6 +52,13 @@ type CreateImportInput = {
 @Injectable()
 export class BillingService {
   constructor(private readonly prisma: PrismaService, private readonly balanceAlerts: BalanceAlertsService, private readonly pricing: PricingService) {}
+
+  listSupplierConnections() {
+    return this.prisma.supplier.findMany({
+      select: { id: true, carrierId: true, name: true, driverCode: true, environment: true, carrier: { select: { name: true } } },
+      orderBy: { name: 'asc' },
+    });
+  }
 
   listImports() {
     return this.prisma.supplierBillImportBatch.findMany({
@@ -45,17 +76,46 @@ export class BillingService {
     return batch;
   }
 
-  async createImport(input: CreateImportInput, createdById: string) {
+  async uploadFedExInvoice(input: Pick<CreateImportInput, 'supplierId' | 'channelId'>, file: { originalname: string; buffer: Buffer } | undefined, createdById: string) {
+    if (!file || !/\.xlsx$/i.test(file.originalname)) throw new BadRequestException('请选择 FedEx .xlsx 账单');
+    const filename = Buffer.from(file.originalname, 'latin1').toString('utf8');
+    return this.createImport({
+      ...input, originalFilename: filename.includes('\uFFFD') ? file.originalname : filename,
+      ...readFedExInvoice(file.buffer),
+    }, createdById, true);
+  }
+
+  async createImport(input: CreateImportInput, createdById: string, fedex = false) {
     if (!input.rows.length) throw new BadRequestException('账单中至少需要一条明细');
     if (new Set(input.rows.map((row) => row.lineNo)).size !== input.rows.length) throw new BadRequestException('账单行号不可重复');
-    const supplier = await this.prisma.supplier.findUnique({ where: { id: input.supplierId } });
+    const supplier = await this.prisma.carrierChannel.findUnique({
+      where: { id: input.supplierId },
+      select: { id: true, suppliers: { where: { driverCode: 'FEDEX_RELAY' }, select: { id: true } } },
+    });
     if (!supplier) throw new NotFoundException('供应商不存在');
+    if (fedex && !supplier.suppliers.some(({ id }) => !input.channelId || input.channelId === id)) {
+      throw new BadRequestException('请选择已配置 FedEx 的承运商或供应商连接');
+    }
     if (input.channelId) {
       const channel = await this.prisma.supplier.findFirst({ where: { id: input.channelId, carrierId: input.supplierId } });
       if (!channel) throw new BadRequestException('渠道不存在或不属于该供应商');
     }
 
-    const lines = await Promise.all(input.rows.map((row) => this.matchRow(row, input.channelId)));
+    const counts = new Map<string, number>();
+    for (const row of input.rows) {
+      const trackingNumber = row.trackingNumber?.trim();
+      if (trackingNumber) counts.set(trackingNumber, (counts.get(trackingNumber) ?? 0) + 1);
+    }
+    const orders = await this.prisma.order.findMany({
+      where: { carrierTrackingNumber: { in: [...counts.keys()] } },
+      select: orderMatchSelect,
+    });
+    const byTracking = new Map(orders.map((order) => [order.carrierTrackingNumber, order]));
+    const lines = input.rows.map((row) => {
+      const trackingNumber = row.trackingNumber?.trim() ?? '';
+      const issue = (counts.get(trackingNumber) ?? 0) > 1 ? '同一批次有重复运单号，请核实后重新导入' : undefined;
+      return this.matchRow({ ...row, matchIssue: row.matchIssue ?? issue }, input, byTracking.get(trackingNumber), fedex);
+    });
     const matchedRows = lines.filter((line) => line.matchStatus === SupplierBillMatchStatus.MATCHED).length;
     const unmatchedRows = lines.length - matchedRows;
     return this.prisma.supplierBillImportBatch.create({
@@ -78,46 +138,75 @@ export class BillingService {
   }
 
   async applyImport(batchId: string, createdById: string) {
-    const batch = await this.getImport(batchId);
-    if (batch.status === SupplierBillImportStatus.APPLIED) throw new ConflictException('该账单批次已应用，不能重复处理');
-    const matched = batch.lines.filter((line) => line.matchStatus === SupplierBillMatchStatus.MATCHED && line.orderId);
-    if (!matched.length) throw new BadRequestException('没有可应用的已匹配账单明细');
-    if (matched.some((line) => line.reconciliation)) throw new ConflictException('存在已进入对账流程的明细，请刷新后处理');
-
     await this.prisma.$transaction(async (tx) => {
+      const batch = await tx.supplierBillImportBatch.findUnique({
+        where: { id: batchId }, include: { lines: { where: { matchStatus: SupplierBillMatchStatus.MATCHED } } },
+      });
+      if (!batch) throw new NotFoundException('账单导入批次不存在');
+      if (batch.status === SupplierBillImportStatus.APPLIED) throw new ConflictException('该账单批次已应用，不能重复处理');
+      const matched = batch.lines.filter((line) => line.orderId && line.matchStatus === SupplierBillMatchStatus.MATCHED);
+      if (!matched.length) throw new BadRequestException('没有可应用的已匹配账单明细');
+
+      let applied = 0;
       for (const line of matched) {
-        const existing = await tx.orderReconciliation.findUnique({ where: { orderId: line.orderId! } });
-        if (existing) throw new ConflictException('订单已存在待确认或已完成的对账记录，不能重复导入');
-        const order = await tx.order.findUniqueOrThrow({ where: { id: line.orderId! }, select: { shipmentStatus: true, feeStatus: true, prechargedAmount: true } });
-        if (order.shipmentStatus === ShipmentStatus.CANCELLED || order.feeStatus === FeeStatus.REFUNDED) throw new ConflictException('已取消或已退款订单不能应用供应商账单');
+        const order = await tx.order.findUniqueOrThrow({
+          where: { id: line.orderId! },
+          select: {
+            ...orderMatchSelect, prechargedAmount: true,
+            boxes: { select: boxSelect },
+          },
+        });
+        const result = this.matchRow({
+          lineNo: line.lineNo,
+          trackingNumber: line.trackingNumber ?? undefined,
+          currency: line.currency ?? undefined,
+          rawData: line.rawData as Record<string, unknown>,
+        }, { ...batch, channelId: batch.channelId ?? undefined }, order, this.isFedExLine(line.rawData));
+        if (result.matchStatus !== SupplierBillMatchStatus.MATCHED) {
+          await tx.supplierBillImportLine.update({
+            where: { id: line.id }, data: { matchStatus: result.matchStatus, matchMessage: result.matchMessage },
+          });
+          continue;
+        }
         await tx.order.update({
           where: { id: line.orderId! },
           data: {
-            supplierActualWeightKg: line.supplierActualWeightKg,
-            finalChargeableWeightKg: line.finalChargeableWeightKg,
-            supplierFinalCost: line.supplierFinalCost,
+            supplierActualWeightKg: line.supplierActualWeightKg ?? undefined,
+            finalChargeableWeightKg: line.finalChargeableWeightKg ?? undefined,
+            supplierFinalCost: line.supplierFinalCost ?? undefined,
             actualDataSource: ActualDataSource.BILL_EXCEL_IMPORT,
             feeStatus: FeeStatus.RECONCILIATION_PENDING,
           },
         });
+        for (const box of this.fedexBoxWeights(order.boxes, line)) {
+          await tx.orderBox.update({ where: { id: box.boxId }, data: { finalChargeableWeightKg: box.finalChargeableWeightKg } });
+        }
         await tx.orderReconciliation.create({
           data: {
             orderId: line.orderId!,
             sourceLineId: line.id,
             prechargedAmount: order.prechargedAmount,
-            currency: batch.currency,
+            currency: order.currency,
             createdById,
           },
         });
         await tx.supplierBillImportLine.update({ where: { id: line.id }, data: { matchStatus: SupplierBillMatchStatus.APPLIED, matchMessage: '已写入订单实际数据，等待会计确认差额' } });
+        applied++;
       }
-      await tx.supplierBillImportBatch.update({ where: { id: batchId }, data: { status: SupplierBillImportStatus.APPLIED, appliedAt: new Date() } });
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      await tx.supplierBillImportBatch.update({
+        where: { id: batchId },
+        data: {
+          status: applied ? SupplierBillImportStatus.APPLIED : SupplierBillImportStatus.PARTIALLY_MATCHED,
+          appliedAt: applied ? new Date() : undefined, matchedRows: applied, unmatchedRows: batch.totalRows - applied,
+        },
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 60_000 });
     return this.getImport(batchId);
   }
 
   listReconciliations() {
     return this.prisma.orderReconciliation.findMany({
+      where: { order: activeOrder },
       include: {
         order: {
           include: {
@@ -140,6 +229,63 @@ export class BillingService {
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  async listReconciliationOrders() {
+    const orders = await this.prisma.order.findMany({
+      where: activeOrder,
+      select: {
+        id: true, orderNo: true, carrierTrackingNumber: true, currency: true, createdAt: true,
+        customer: { select: { username: true } }, service: { select: { name: true } },
+        estimatedChargeableKg: true, finalChargeableWeightKg: true,
+        reconciliation: {
+          select: {
+            id: true, status: true, finalAmount: true,
+            sourceLine: { select: { supplierFinalCost: true, currency: true, rawData: true } },
+            recalculations: { orderBy: { createdAt: 'desc' }, take: 1, select: { quoteSnapshot: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return orders.map(({ reconciliation, ...order }) => ({
+      ...order,
+      reconciliationId: reconciliation?.id,
+      status: reconciliation?.status ?? 'AWAITING_INVOICE',
+      finalAmount: reconciliation?.finalAmount,
+      costDifference: this.compareSupplierCost(reconciliation?.sourceLine, reconciliation?.recalculations[0]?.quoteSnapshot).difference,
+    }));
+  }
+
+  async getReconciliationOrder(orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, ...activeOrder },
+      select: {
+        ...reviewOrderSelect,
+        reconciliation: {
+          include: {
+            sourceLine: { include: { batch: { select: { id: true, originalFilename: true, currency: true, supplier: { select: { name: true } } } } } },
+            recalculations: { orderBy: { createdAt: 'desc' }, take: 1 },
+          },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException('有效订单不存在');
+    const { reconciliation, ...detail } = order;
+    let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
+    let quoteError: string | undefined;
+    if (!quote && reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
+      try {
+        ({ quote } = await this.quoteReviewOrder(order, order.createdAt));
+      } catch (error) {
+        if (!(error instanceof HttpException)) throw error;
+        quoteError = error.message;
+      }
+    }
+    return {
+      order: detail, reconciliation, quote, quoteError,
+      cost: this.compareSupplierCost(reconciliation?.sourceLine, quote),
+    };
   }
 
   listCancellationRefunds() {
@@ -166,28 +312,69 @@ export class BillingService {
   }
 
   async recalculate(reconciliationId: string, input: { asOfDate?: string; boxes?: Array<{ boxId: string; finalChargeableWeightKg: string }> }, createdById: string) {
-    const reconciliation = await this.prisma.orderReconciliation.findUnique({ where: { id: reconciliationId }, include: { order: { include: { service: true, boxes: true } } } });
+    const reconciliation = await this.prisma.orderReconciliation.findUnique({
+      where: { id: reconciliationId }, include: { order: { select: reviewOrderSelect } },
+    });
     if (!reconciliation) throw new NotFoundException('对账记录不存在');
-    if (reconciliation.status !== ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) throw new ConflictException('只有待会计确认的订单可以重算');
+    this.ensureRecalculationAllowed(reconciliation);
     const asOfDate = input.asOfDate ? new Date(input.asOfDate) : reconciliation.order.createdAt;
     if (Number.isNaN(asOfDate.valueOf())) throw new BadRequestException('重算计费日期无效');
-    let weights: string[];
-    if (reconciliation.order.service.measurementMethod === MeasurementMethod.PER_BOX) {
-      const supplied = new Map((input.boxes ?? []).map((box) => [box.boxId, box.finalChargeableWeightKg]));
-      const allowedBoxIds = new Set(reconciliation.order.boxes.map((box) => box.id));
-      if ([...supplied.keys()].some((boxId) => !allowedBoxIds.has(boxId))) throw new BadRequestException('存在不属于该订单的箱号，不能保存最终收费重');
-      const missing = reconciliation.order.boxes.filter((box) => !supplied.get(box.id) && !box.finalChargeableWeightKg);
-      if (missing.length) throw new BadRequestException(`按箱计价必须填写每箱最终收费重，缺少箱号：${missing.map((box) => box.boxNo).join('、')}`);
-      if (input.boxes?.length) await this.prisma.$transaction(input.boxes.map((box) => this.prisma.orderBox.update({ where: { id: box.boxId }, data: { finalChargeableWeightKg: box.finalChargeableWeightKg } })));
-      const refreshed = await this.prisma.orderBox.findMany({ where: { orderId: reconciliation.orderId }, orderBy: { boxNo: 'asc' } });
-      weights = refreshed.map((box) => box.finalChargeableWeightKg!.toString());
-    } else {
-      if (!reconciliation.order.finalChargeableWeightKg) throw new BadRequestException('按票计价必须先录入整票最终收费重');
-      weights = [reconciliation.order.finalChargeableWeightKg.toString()];
-    }
-    const quote = await this.pricing.quote(reconciliation.order.customerId, reconciliation.order.serviceId, reconciliation.order.recipientCountryCode, weights, reconciliation.order.recipientPostcode, reconciliation.order.boxes.map((box) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true });
-    const record = await this.prisma.orderPriceRecalculation.create({ data: { reconciliationId, orderId: reconciliation.orderId, asOfDate, calculatedAmount: quote.total, chargeableWeightsKg: weights, quoteSnapshot: JSON.parse(JSON.stringify(quote)) as Prisma.InputJsonValue, createdById } });
+    const { weights, quote } = await this.quoteReviewOrder(reconciliation.order, asOfDate, input.boxes);
+    const record = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.orderReconciliation.findUniqueOrThrow({
+        where: { id: reconciliationId },
+        include: { order: { select: { shipmentStatus: true, feeStatus: true } } },
+      });
+      this.ensureRecalculationAllowed(current);
+      if (reconciliation.order.service.measurementMethod === MeasurementMethod.PER_BOX) {
+        for (const box of input.boxes ?? []) {
+          await tx.orderBox.update({ where: { id: box.boxId }, data: { finalChargeableWeightKg: box.finalChargeableWeightKg } });
+        }
+      }
+      return this.saveRecalculation(tx, reconciliation, asOfDate, { weights, quote }, createdById);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     return { ...record, quote };
+  }
+
+  private ensureRecalculationAllowed(item: { status: ReconciliationStatus; order: { shipmentStatus: ShipmentStatus; feeStatus: FeeStatus } }) {
+    if (item.order.shipmentStatus === ShipmentStatus.CANCELLED || item.order.feeStatus === FeeStatus.REFUNDED) throw new ConflictException('已取消或已退款订单不能重算');
+    if (item.status !== ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) throw new ConflictException('只有待会计确认的订单可以重算');
+  }
+
+  private async quoteReviewOrder(order: ReviewOrder, asOfDate: Date, boxes: Array<{ boxId: string; finalChargeableWeightKg: string }> = []) {
+    let weights: string[];
+    if (order.service.measurementMethod === MeasurementMethod.PER_BOX) {
+      const supplied = new Map(boxes.map((box) => [box.boxId, box.finalChargeableWeightKg]));
+      if (supplied.size !== boxes.length) throw new BadRequestException('同一个箱号只能填写一次');
+      const allowedBoxIds = new Set(order.boxes.map((box) => box.id));
+      if ([...supplied.keys()].some((boxId) => !allowedBoxIds.has(boxId))) throw new BadRequestException('存在不属于该订单的箱号，不能保存最终收费重');
+      const missing = order.boxes.filter((box) => !supplied.get(box.id) && !box.finalChargeableWeightKg);
+      if (missing.length) throw new BadRequestException(`按箱计价必须填写每箱最终收费重，缺少箱号：${missing.map((box) => box.boxNo).join('、')}`);
+      weights = order.boxes.map((box) => supplied.get(box.id) ?? box.finalChargeableWeightKg!.toString());
+    } else {
+      if (!order.finalChargeableWeightKg) throw new BadRequestException('按票计价必须先录入整票最终收费重');
+      weights = [order.finalChargeableWeightKg.toString()];
+    }
+    if (!weights.length || weights.some((value) => new Prisma.Decimal(value).lte(0))) throw new BadRequestException('每个计费重量须大于 0 kg');
+    const quote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true });
+    if (quote.currency !== order.currency) throw new ConflictException('重算币种与订单币种不同，请核对成本表');
+    return { weights, quote };
+  }
+
+  private saveRecalculation(
+    tx: Prisma.TransactionClient,
+    reconciliation: { id: string; orderId: string },
+    asOfDate: Date,
+    { weights, quote }: Awaited<ReturnType<BillingService['quoteReviewOrder']>>,
+    createdById: string,
+  ) {
+    return tx.orderPriceRecalculation.create({
+      data: {
+        reconciliationId: reconciliation.id, orderId: reconciliation.orderId, asOfDate,
+        calculatedAmount: quote.total, chargeableWeightsKg: weights,
+        quoteSnapshot: JSON.parse(JSON.stringify(quote)) as Prisma.InputJsonValue, createdById,
+      },
+    });
   }
 
   async confirmReconciliation(reconciliationId: string, input: { finalReceivableAmount: string; confirmationNote?: string }, confirmedById: string) {
@@ -195,7 +382,11 @@ export class BillingService {
     return this.prisma.$transaction(async (tx) => {
       const reconciliation = await tx.orderReconciliation.findUnique({
         where: { id: reconciliationId },
-        include: { order: { include: { customer: { include: { wallets: true } } } } },
+        include: {
+          order: { select: { ...reviewOrderSelect, customer: { include: { wallets: true } } } },
+          sourceLine: { select: { rawData: true } },
+          recalculations: { select: { id: true }, take: 1 },
+        },
       });
       if (!reconciliation) throw new NotFoundException('对账记录不存在');
       if (reconciliation.status !== ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) throw new ConflictException('该对账记录已处理，不能重复确认');
@@ -203,6 +394,15 @@ export class BillingService {
       if (reconciliation.order.currency !== reconciliation.currency) throw new ConflictException('订单与对账币种不一致，无法确认');
       const wallet = reconciliation.order.customer.wallets.find((item) => item.currency === reconciliation.currency);
       if (!wallet) throw new NotFoundException('客户对应币种的钱包不存在');
+
+      if (this.isFedExLine(reconciliation.sourceLine.rawData) && !reconciliation.recalculations.length) {
+        const asOfDate = reconciliation.order.createdAt;
+        const priced = await this.quoteReviewOrder(reconciliation.order, asOfDate).catch((error) => {
+          if (!(error instanceof HttpException)) throw error;
+          return null;
+        });
+        if (priced) await this.saveRecalculation(tx, reconciliation, asOfDate, priced, confirmedById);
+      }
 
       const difference = finalAmount.minus(reconciliation.prechargedAmount);
       const ledgerAmount = difference.greaterThan(0) ? difference.negated() : difference.abs();
@@ -244,7 +444,7 @@ export class BillingService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
-  private async matchRow(row: ImportedRow, channelId?: string): Promise<Prisma.SupplierBillImportLineCreateWithoutBatchInput> {
+  private matchRow(row: ImportedRow, input: Pick<CreateImportInput, 'supplierId' | 'channelId' | 'currency'>, order: MatchOrder | undefined, fedex: boolean): Prisma.SupplierBillImportLineCreateWithoutBatchInput {
     const trackingNumber = row.trackingNumber?.trim() || undefined;
     const data = {
       lineNo: row.lineNo,
@@ -255,13 +455,48 @@ export class BillingService {
       currency: row.currency,
       rawData: row.rawData as Prisma.InputJsonValue,
     };
+    if (row.matchIssue) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: row.matchIssue };
     if (!trackingNumber) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '账单行缺少运单号' };
-    const order = await this.prisma.order.findUnique({ where: { carrierTrackingNumber: trackingNumber }, include: { service: true, reconciliation: true } });
     if (!order) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '未找到对应系统订单' };
-    if (order.shipmentStatus === ShipmentStatus.CANCELLED || order.feeStatus === FeeStatus.REFUNDED) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '订单已取消或退款，不参与供应商账单对账' };
-    if (channelId && order.service.supplierId !== channelId) return { ...data, matchStatus: SupplierBillMatchStatus.CHANNEL_MISMATCH, matchMessage: '运单所属供应商与导入供应商不一致', order: { connect: { id: order.id } } };
+    if (order.shipmentStatus === ShipmentStatus.CANCELLED || order.feeStatus === FeeStatus.REFUNDED) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '订单已取消或已退款' };
+    if (order.carrierTrackingNumber !== trackingNumber) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '订单运单号已变更' };
+    if (order.service.supplier.carrierId !== input.supplierId || (input.channelId && order.service.supplierId !== input.channelId) || (fedex && order.service.supplier.driverCode !== 'FEDEX_RELAY')) {
+      return { ...data, matchStatus: SupplierBillMatchStatus.CHANNEL_MISMATCH, matchMessage: '运单所属承运商或供应商连接不一致' };
+    }
+    if (order.currency !== input.currency || (row.currency && row.currency !== input.currency)) return { ...data, matchStatus: SupplierBillMatchStatus.UNMATCHED, matchMessage: '账单与订单币种不一致' };
     if (order.reconciliation) return { ...data, matchStatus: SupplierBillMatchStatus.ALREADY_RECONCILING, matchMessage: '订单已有对账记录', order: { connect: { id: order.id } } };
     return { ...data, matchStatus: SupplierBillMatchStatus.MATCHED, matchMessage: '已匹配订单，待应用', order: { connect: { id: order.id } } };
+  }
+
+  private isFedExLine(rawData: unknown) {
+    return (rawData as { source?: string } | null)?.source === 'fedex-xlsx';
+  }
+
+  private fedexBoxWeights(boxes: ReviewOrder['boxes'], line: { rawData: Prisma.JsonValue; finalChargeableWeightKg: Prisma.Decimal | null }) {
+    if (!this.isFedExLine(line.rawData)) return [];
+    const { packages } = line.rawData as { packages?: Array<{ trackingNumber: string; chargeableWeightKg: string | null }> };
+    if (!Array.isArray(packages)) return [];
+    if (boxes.length === 1 && !packages.length && line.finalChargeableWeightKg) {
+      return [{ boxId: boxes[0]!.id, finalChargeableWeightKg: line.finalChargeableWeightKg.toString() }];
+    }
+    const byTracking = new Map(packages.map((item) => [item.trackingNumber, item.chargeableWeightKg]));
+    const trackingNumbers = boxes.map((box) => box.carrierTrackingNumber ?? box.label?.trackingNumber);
+    return boxes.flatMap((box, index) => {
+      const tracking = trackingNumbers[index];
+      const weight = tracking && byTracking.get(tracking);
+      return weight && trackingNumbers.indexOf(tracking) === trackingNumbers.lastIndexOf(tracking)
+        ? [{ boxId: box.id, finalChargeableWeightKg: weight }] : [];
+    });
+  }
+
+  private compareSupplierCost(line: { rawData: Prisma.JsonValue; supplierFinalCost: Prisma.Decimal | null; currency: string | null } | undefined, quote: unknown) {
+    const priced = quote as { currency?: string; supplierTotalCost?: string } | null;
+    const supplier = line && this.isFedExLine(line.rawData) ? line.supplierFinalCost : null;
+    const system = priced?.supplierTotalCost ?? null;
+    return {
+      supplier: supplier?.toFixed(2) ?? null, system, systemCurrency: priced?.currency,
+      difference: supplier && system != null && line?.currency === priced?.currency ? supplier.minus(system).toFixed(2) : null,
+    };
   }
 
   private number(prefix: string) {

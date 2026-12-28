@@ -5,13 +5,15 @@ import { UpsOfficialConfig } from '../connectors/ups-official.config';
 import { UPS_EU_COUNTRIES } from '../connectors/connector-drivers.registry';
 import { FedexRelayConfig } from '../connectors/fedex-relay.config';
 import { DpdRelayConfig } from '../connectors/dpd-relay.config';
+import { NextslsDpdConfig } from '../connectors/nextsls-dpd.config';
+import { NEXTSLS_DPD_DRIVER, parsePostcodeOverrides } from '../connectors/nextsls-dpd-routing';
 import { connectorDrivers, fedexRoutePreset, getConnectorDriver, normalizeBusinessConfig, normalizeRouteFieldConfig, routeFieldSchema } from '../connectors/connector-drivers.registry';
 
 type SupplierInput = { carrierId: string; code: string; name: string; driverCode: string; environment: ChannelEnvironment; actualDataSource?: ActualDataSource; businessConfig?: Record<string, unknown> };
 
 @Injectable()
 export class ProductsService {
-  constructor(private readonly prisma: PrismaService, private readonly fedexConfig: FedexRelayConfig, private readonly upsConfig: UpsOfficialConfig, private readonly dpdConfig?: DpdRelayConfig) {}
+  constructor(private readonly prisma: PrismaService, private readonly fedexConfig: FedexRelayConfig, private readonly upsConfig: UpsOfficialConfig, private readonly dpdConfig?: DpdRelayConfig, private readonly nextslsConfig?: NextslsDpdConfig) {}
 
   async connectorDrivers() {
     const suppliers = await this.prisma.supplier.findMany({ select: { code: true, name: true, driverCode: true, environment: true } });
@@ -21,7 +23,7 @@ export class ProductsService {
     });
   }
   private connectionStatus(supplier: { code: string; driverCode: string; environment: string }) {
-    const status = supplier.driverCode === 'UPS_OFFICIAL' ? this.upsConfig.status(supplier.code) : supplier.driverCode === 'FEDEX_RELAY' ? this.fedexConfig.status(supplier.code, supplier.environment === 'PRODUCTION') : supplier.driverCode === 'DPD_RELAY_UK' ? this.dpdConfig?.status(supplier.code) ?? { configured: false, environment: null } : { configured: false, environment: null };
+    const status = supplier.driverCode === 'UPS_OFFICIAL' ? this.upsConfig.status(supplier.code) : supplier.driverCode === 'FEDEX_RELAY' ? this.fedexConfig.status(supplier.code, supplier.environment === 'PRODUCTION') : supplier.driverCode === 'DPD_RELAY_UK' ? this.dpdConfig?.status(supplier.code) ?? { configured: false, environment: null } : supplier.driverCode === NEXTSLS_DPD_DRIVER ? this.nextslsConfig?.status(supplier.code) ?? { configured: false, environment: null } : { configured: false, environment: null };
     const environmentMatches = status.environment?.toUpperCase() === supplier.environment;
     return { ...status, configured: status.configured && environmentMatches, environmentMatches };
   }
@@ -74,13 +76,13 @@ export class ProductsService {
   async createSupplier(data: SupplierInput) {
     const carrier = await this.prisma.carrierChannel.findFirst({ where: { id: data.carrierId, enabled: true } }); if (!carrier) throw new NotFoundException('尾程渠道不存在或已停用');
     const driver = getConnectorDriver(data.driverCode); if (!driver || !driver.carrierCodes.includes(carrier.code)) throw new ConflictException('所选接口不支持该尾程渠道');
-    let businessConfig: Record<string, unknown>; try { businessConfig = normalizeBusinessConfig(driver, data.businessConfig); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : '业务参数无效'); }
+    let businessConfig: Record<string, unknown>; try { businessConfig = normalizeBusinessConfig(driver, data.businessConfig); if (data.driverCode === NEXTSLS_DPD_DRIVER) parsePostcodeOverrides(businessConfig.postcodeOverrides); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : '业务参数无效'); }
     const actualDataSource = (businessConfig.actualDataSource as ActualDataSource | undefined) ?? data.actualDataSource ?? ActualDataSource.BILL_EXCEL_IMPORT;
     try { return await this.prisma.supplier.create({ data: { carrierId: data.carrierId, code: data.code.trim().toUpperCase(), name: data.name.trim(), driverCode: data.driverCode, environment: data.environment, actualDataSource, businessConfig: businessConfig as Prisma.InputJsonValue, encryptedConfig: {} } }); } catch { throw new ConflictException('供应商编号已存在或参数无效'); }
   }
   async updateSupplier(id: string, data: Partial<Pick<SupplierInput, 'name' | 'environment' | 'actualDataSource' | 'businessConfig'>>) {
     const supplier = await this.prisma.supplier.findUnique({ where: { id } }); if (!supplier) throw new NotFoundException('供应商连接不存在'); const driver = getConnectorDriver(supplier.driverCode)!;
-    let businessConfig: Record<string, unknown>; try { businessConfig = normalizeBusinessConfig(driver, data.businessConfig ?? supplier.businessConfig as Record<string, unknown>); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : '业务参数无效'); }
+    let businessConfig: Record<string, unknown>; try { businessConfig = normalizeBusinessConfig(driver, data.businessConfig ?? supplier.businessConfig as Record<string, unknown>); if (supplier.driverCode === NEXTSLS_DPD_DRIVER) parsePostcodeOverrides(businessConfig.postcodeOverrides); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : '业务参数无效'); }
     return this.prisma.supplier.update({ where: { id }, data: { name: data.name?.trim() || supplier.name, environment: data.environment ?? supplier.environment, actualDataSource: (businessConfig.actualDataSource as ActualDataSource | undefined) ?? data.actualDataSource ?? supplier.actualDataSource, businessConfig: businessConfig as Prisma.InputJsonValue } });
   }
   async setSupplierEnabled(id: string, enabled: boolean) { await this.supplier(id); return this.prisma.supplier.update({ where: { id }, data: { enabled } }); }
@@ -140,6 +142,7 @@ export class ProductsService {
     if (!supplier) throw new NotFoundException('供应商不存在、已停用或当前环境不可下单');
     const upsProfile = supplier.driverCode === 'UPS_OFFICIAL' ? this.upsConfig.connection(supplier.code, supplier.environment) : undefined;
     const dpdProfile = supplier.driverCode === 'DPD_RELAY_UK' ? this.dpdConfig?.connection(supplier.code, supplier.environment) : undefined;
+    const nextslsProfile = supplier.driverCode === NEXTSLS_DPD_DRIVER ? this.nextslsConfig?.connection(supplier.code, supplier.environment) : undefined;
     const unifiedService = this.resolveFedexUnifiedService(supplier.driverCode, supplier.services);
     if (supplier.countryRoutes.length !== 1) throw new ConflictException(supplier.countryRoutes.length ? `供应商 ${supplier.name} 在 ${countryCode} 存在多个可用国家路由，请修正路由配置` : `供应商 ${supplier.name} 暂未配置 ${countryCode} 的国家路由`);
     const route = supplier.countryRoutes[0]!;
@@ -153,7 +156,8 @@ export class ProductsService {
       if (route.service.minPieces < 1 || route.service.minPieces > 999) throw new ConflictException('DPD 英国本土服务最小件数必须在 1–999 之间');
       if (!route.carrierServiceType || route.carrierServiceType.length > 5) throw new ConflictException('DPD 路由 ProductCode 必须填写文档中的产品代码（最长 5 字符），不能填写产品名称或连接编号');
     }
-    return { destinationCountryCode: countryCode, shipperCountryCode: upsProfile?.shipper.countryCode ?? (dpdProfile ? 'GB' : undefined), accountFingerprint: upsProfile ? this.upsConfig.accountFingerprint(upsProfile) : dpdProfile ? this.dpdConfig?.accountFingerprint(dpdProfile) : undefined, supplier: { id: supplier.id, code: supplier.code, name: supplier.name, environment: supplier.environment, driverCode: supplier.driverCode, carrier: supplier.carrier }, route: { id: route.id, code: route.code, name: route.name, routeType: route.routeType, carrierServiceType: route.carrierServiceType, countryCodes: route.countries.map((item) => item.countryCode), fieldSchema: routeFieldSchema(supplier.driverCode, route.customsMode, route.fieldConfig as Record<string, unknown>, route.routeType) }, service: { id: route.service.id, code: route.service.code, name: route.service.name, currency: route.service.currency, measurementMethod: route.service.measurementMethod, allowsMultiPiece: route.service.allowsMultiPiece, minPieces: route.service.minPieces } };
+    if (supplier.driverCode === NEXTSLS_DPD_DRIVER && (countryCode !== 'GB' || route.routeType !== 'DEFAULT' || route.carrierServiceType !== '001' || route.customsMode !== 'NONE' || (route.fieldConfig as any)?.shipmentOptions?.length)) throw new ConflictException('新智慧 DPD 须配置 GB 默认路由，基础服务代码 001；002 由邮编自动选择');
+    return { destinationCountryCode: countryCode, shipperCountryCode: upsProfile?.shipper.countryCode ?? (dpdProfile || nextslsProfile ? 'GB' : undefined), accountFingerprint: upsProfile ? this.upsConfig.accountFingerprint(upsProfile) : dpdProfile ? this.dpdConfig?.accountFingerprint(dpdProfile) : nextslsProfile ? this.nextslsConfig?.accountFingerprint(nextslsProfile) : undefined, supplier: { id: supplier.id, code: supplier.code, name: supplier.name, environment: supplier.environment, driverCode: supplier.driverCode, carrier: supplier.carrier }, route: { id: route.id, code: route.code, name: route.name, routeType: route.routeType, carrierServiceType: route.carrierServiceType, countryCodes: route.countries.map((item) => item.countryCode), fieldSchema: routeFieldSchema(supplier.driverCode, route.customsMode, route.fieldConfig as Record<string, unknown>, route.routeType) }, service: { id: route.service.id, code: route.service.code, name: route.service.name, currency: route.service.currency, measurementMethod: route.service.measurementMethod, allowsMultiPiece: route.service.allowsMultiPiece, minPieces: route.service.minPieces } };
   }
   /** Resolve an externally selected service without exposing its supplier connection. */
   async resolvePublicServiceRoute(serviceId: string, countryInput: string) {
@@ -190,6 +194,7 @@ export class ProductsService {
     if (supplier.driverCode === 'UPS_OFFICIAL' && (data.routeType !== 'DEFAULT' || countries.some(code => !UPS_EU_COUNTRIES.includes(code)) || fieldConfig.shipmentOptions.length)) throw new BadRequestException('UPS 首期只支持 Standard 默认路由、欧盟国家，不支持税务贸易或特殊物品选项');
     if (supplier.driverCode === 'DPD_RELAY_UK' && (data.routeType !== 'DEFAULT' || countries.length !== 1 || countries[0] !== 'GB' || fieldConfig.shipmentOptions.length || (data.customsMode && data.customsMode !== 'NONE'))) throw new BadRequestException('DPD 英国本土仅允许 GB 默认路由，不支持跨境清关和特殊选项');
     if (supplier.driverCode === 'DPD_RELAY_UK' && (!data.carrierServiceType?.trim() || data.carrierServiceType.trim().length > 5)) throw new BadRequestException('DPD 路由 ProductCode 最长 5 字符；普通国内货物文档列出 NDOC，不要填写产品名称或连接编号');
+    if (supplier.driverCode === NEXTSLS_DPD_DRIVER && (data.routeType !== 'DEFAULT' || countries.length !== 1 || countries[0] !== 'GB' || data.carrierServiceType?.trim() !== '001' || (data.customsMode && data.customsMode !== 'NONE') || fieldConfig.shipmentOptions.length)) throw new BadRequestException('新智慧 DPD 仅允许 GB 默认路由，基础服务 001；002 自动选择');
     const preset = supplier.driverCode === 'FEDEX_RELAY' ? fedexRoutePreset(data.routeType) : supplier.driverCode === 'UPS_OFFICIAL' ? { carrierServiceType: '11', customsMode: 'NONE' } : undefined;
     if (supplier.driverCode === 'FEDEX_RELAY' && !preset) throw new BadRequestException('FedEx Relay 仅支持荷兰本土或泛欧国家路由');
     if (preset && data.carrierServiceType?.trim() && data.carrierServiceType.trim().toUpperCase() !== preset.carrierServiceType) throw new BadRequestException(`${data.routeType} 路由的承运商服务代码已固定为 ${preset.carrierServiceType}`);

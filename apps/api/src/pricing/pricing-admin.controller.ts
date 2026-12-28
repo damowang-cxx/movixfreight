@@ -12,7 +12,7 @@ class AdminQuoteDto { @IsString() customerId!: string; @IsString() serviceId!: s
 class CountryDto { @Matches(/^[A-Za-z]{2}$/) code!: string; @IsString() chineseName!: string; }
 class CountryEnabledDto { @IsBoolean() enabled!: boolean; }
 class CostTableDto {
-  @IsString() supplierId!: string; @IsString() versionNo!: string; @IsString() countriesText!: string; @IsEnum(Currency) currency!: Currency; @IsEnum(PriceVersionStatus) status!: PriceVersionStatus; @IsString() effectiveFrom!: string; @IsString() effectiveTo!: string;
+  @IsString() supplierId!: string; @IsString() versionNo!: string; @IsString() countriesText!: string; @IsOptional() @IsString() carrierServiceCode?: string; @IsEnum(Currency) currency!: Currency; @IsEnum(PriceVersionStatus) status!: PriceVersionStatus; @IsString() effectiveFrom!: string; @IsString() effectiveTo!: string;
   @Matches(/^\d+(\.\d{1,3})?$/) minWeightKg!: string; @IsOptional() @Matches(/^\d+(\.\d{1,3})?$/) maxWeightKg?: string; @IsInt() minBoxes!: number; @IsOptional() @IsInt() maxBoxes?: number;
 }
 class PriceGridDto { @IsString() pastedText!: string; }

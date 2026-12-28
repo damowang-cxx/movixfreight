@@ -506,6 +506,8 @@ model SupplierCostVersion {
   id            String             @id @default(cuid())
   carrierId     String             @map("supplierId")
   supplierConnectionId String?
+  /// Only NEXTSLS_DPD_UK uses 001/002; null retains legacy cost tables.
+  carrierServiceCode String?
   versionNo     String
   currency      Currency
   status        PriceVersionStatus @default(DRAFT)

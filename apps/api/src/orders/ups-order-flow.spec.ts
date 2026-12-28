@@ -209,8 +209,8 @@ test('UPS country routes require exact configured profile, enabled service, uniq
 });
 test('durable queue claim prevents duplicate carrier creation, including redelivery after restart', async () => {
   const job: any = { status: 'PENDING', stage: 'QUEUED' }; let executed = 0;
-  const db: any = { shipmentDispatchJob: { updateMany: async ({ where, data }: any) => { if (where.status !== job.status) return { count: 0 }; Object.assign(job, data); return { count: 1 }; }, update: async ({ data }: any) => Object.assign(job, data) } };
-  const operations: any = { create: async (_id: string, stage: any) => { executed++; await stage('CREATING'); } };
+  const db: any = { shipmentDispatchJob: { findUnique: async () => job, updateMany: async ({ where, data }: any) => { if (where.status !== job.status) return { count: 0 }; Object.assign(job, data); return { count: 1 }; }, update: async ({ data }: any) => Object.assign(job, data) } };
+  const operations: any = { create: async (_id: string, stage: any) => { executed++; await stage('CREATING'); return { orderId: 'order1', labelCount: 1 }; } };
   const queue = new ShipmentDispatchQueueService({ get: () => undefined } as any, db, operations);
   await Promise.all([(queue as any).process('order1'), (queue as any).process('order1')]);
   const restarted = new ShipmentDispatchQueueService({ get: () => undefined } as any, db, operations); await (restarted as any).process('order1');

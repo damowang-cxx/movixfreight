@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { AdminRole, Currency } from '@prisma/client';
 import { Type } from 'class-transformer';
 import { IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsObject, IsOptional, IsString, Matches, Min, ValidateNested } from 'class-validator';
@@ -26,6 +27,11 @@ class CreateSupplierBillImportDto {
   @IsArray() @ValidateNested({ each: true }) @Type(() => SupplierBillRowDto) rows!: SupplierBillRowDto[];
 }
 
+class UploadFedExInvoiceDto {
+  @IsString() supplierId!: string;
+  @IsOptional() @IsString() channelId?: string;
+}
+
 class ConfirmReconciliationDto {
   @Matches(/^\d+(\.\d{1,2})?$/) finalReceivableAmount!: string;
   @IsOptional() @IsString() confirmationNote?: string;
@@ -39,16 +45,24 @@ class ConfirmCancellationRefundDto { @IsBoolean() approved!: boolean; @IsOptiona
 export class BillingAdminController {
   constructor(private readonly billing: BillingService) {}
 
+  @Get('supplier-connections')
+  listSupplierConnections() { return this.billing.listSupplierConnections(); }
+
   @Get('imports')
   listImports() { return this.billing.listImports(); }
 
   @Get('imports/:batchId')
   getImport(@Param('batchId') batchId: string) { return this.billing.getImport(batchId); }
 
-  /** Receives rows normalized by the future CSV/XLSX mapping layer. No customer money is changed here. */
   @Post('imports')
   createImport(@Body() input: CreateSupplierBillImportDto, @CurrentUser() operator: AuthPrincipal) {
     return this.billing.createImport(input, operator.sub);
+  }
+
+  @Post('imports/fedex')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1 } }))
+  uploadFedExInvoice(@Body() input: UploadFedExInvoiceDto, @UploadedFile() file: { originalname: string; buffer: Buffer } | undefined, @CurrentUser() operator: AuthPrincipal) {
+    return this.billing.uploadFedExInvoice(input, file, operator.sub);
   }
 
   /** Copies matched carrier actuals to orders and creates finance-review cases. No wallet ledger is written. */
@@ -59,6 +73,12 @@ export class BillingAdminController {
 
   @Get('reconciliations')
   listReconciliations() { return this.billing.listReconciliations(); }
+
+  @Get('reconciliation-orders')
+  listReconciliationOrders() { return this.billing.listReconciliationOrders(); }
+
+  @Get('reconciliation-orders/:orderId')
+  getReconciliationOrder(@Param('orderId') orderId: string) { return this.billing.getReconciliationOrder(orderId); }
 
   @Get('cancellation-refunds')
   /** 兼容新规则上线前已经产生的待退款记录；新取消订单直接在取消事务中退款。 */

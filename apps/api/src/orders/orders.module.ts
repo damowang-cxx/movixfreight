@@ -1,5 +1,6 @@
 import { UpsShipmentService } from './ups-shipment.service';
 import { DpdShipmentService } from './dpd-shipment.service';
+import { NextslsDpdShipmentService } from './nextsls-dpd-shipment.service';
 import { UpsLabelService } from './ups-label.service';
 import { ShipmentOperationsService } from './shipment-operations.service';
 import { Module } from '@nestjs/common';
@@ -16,5 +17,5 @@ import { LabelPdfService } from './label-pdf.service';
 import { TrackingModule } from '../tracking/tracking.module';
 import { CancellationRefundService } from './cancellation-refund.service';
 
-@Module({ imports: [PricingModule, BalanceAlertsModule, SettingsModule, ProductsModule, TrackingModule], controllers: [CustomerOrdersController, OrdersAdminController], providers: [CancellationRefundService, UpsShipmentService, DpdShipmentService, UpsLabelService, ShipmentOperationsService, OrdersService, FedexValidationService, ShipmentDispatchQueueService, LabelPdfService], exports: [UpsShipmentService, DpdShipmentService, UpsLabelService, ShipmentOperationsService, OrdersService, FedexValidationService, ShipmentDispatchQueueService, LabelPdfService] })
+@Module({ imports: [PricingModule, BalanceAlertsModule, SettingsModule, ProductsModule, TrackingModule], controllers: [CustomerOrdersController, OrdersAdminController], providers: [CancellationRefundService, UpsShipmentService, DpdShipmentService, NextslsDpdShipmentService, UpsLabelService, ShipmentOperationsService, OrdersService, FedexValidationService, ShipmentDispatchQueueService, LabelPdfService], exports: [UpsShipmentService, DpdShipmentService, NextslsDpdShipmentService, UpsLabelService, ShipmentOperationsService, OrdersService, FedexValidationService, ShipmentDispatchQueueService, LabelPdfService] })
 export class OrdersModule {}
