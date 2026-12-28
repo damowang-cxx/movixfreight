@@ -36,6 +36,20 @@ test('取消、退款、已确认或币种冲突的账单不能进入批量结�
   assert.throws(() => prepareBillingConfirmation(mismatch), /币种不一致/);
 });
 
+test('后补费用结算优先采用最新预览，异常标识与确认金额传给服务端，旧重算不会漏收旺季费', () => {
+  const value: any = detail('17.46', '12.06');
+  value.quote.invoiceSettlementVersion = 1;
+  value.reconciliation.recalculations = [{ calculatedAmount: '12.06' }];
+  value.cost = { baseReview: { anomaly: false, difference: '0.00' } };
+  const clean = prepareBillingConfirmation(value);
+  assert.equal(clean.finalReceivableAmount, '17.46'); assert.equal(clean.differenceAmount, '5.40');
+  assert.equal(clean.expectedCalculatedAmount, '17.46'); assert.equal(clean.baseCostAnomaly, false);
+  value.cost.baseReview = { anomaly: true, reason: '基础运费不一致' };
+  assert.equal(prepareBillingConfirmation(value).baseCostAnomaly, true);
+  value.quoteError = '缺少报价规则';
+  assert.throws(() => prepareBillingConfirmation(value), /缺少报价规则/);
+});
+
 test('批量补扣退款分币种汇总，金额精确到分', () => {
   const items = [
     prepareBillingConfirmation(detail('9.50', '8.00')),

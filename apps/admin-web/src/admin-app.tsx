@@ -363,6 +363,8 @@ function RemoteTemplates({ data, request, refresh }: Context) {
 function SupplierChannels({ data, request, refresh }: Context) {
   const [supplierForm] = Form.useForm();
   const [fuelForm] = Form.useForm();
+  const [fuelEditing, setFuelEditing] = useState<any>(null);
+  const [fuelSaving, setFuelSaving] = useState(false);
   const [routeForm] = Form.useForm();
   const [detail, setDetail] = useState<any>(null);
   const [routeEditing, setRouteEditing] = useState<any>(null);
@@ -390,11 +392,17 @@ function SupplierChannels({ data, request, refresh }: Context) {
     finally { setRemovingCarrier(false); }
   };
   const openDetail = async (supplierId: string) => { try { setDetail(await (await request(`/admin/v1/products/suppliers/${supplierId}`)).json()); } catch (error) { showOperationError(error); } };
-  const openCarrierDetail = async (carrierId: string) => { try { fuelForm.resetFields(); setCarrierDetail(await (await request(`/admin/v1/products/carriers/${carrierId}`)).json()); } catch (error) { showOperationError(error); } };
+  const openCarrierDetail = async (carrierId: string) => { try { fuelForm.resetFields(); setFuelEditing(null); setCarrierDetail(await (await request(`/admin/v1/products/carriers/${carrierId}`)).json()); } catch (error) { showOperationError(error); } };
   const saveFuelSurcharge = async (value: any) => {
-    if (!carrierDetail) return;
-    try { await request(`/admin/v1/products/carriers/${carrierDetail.id}/fuel-surcharges`, { method: 'POST', body: JSON.stringify(value) }); message.success('渠道燃油费率已保存'); fuelForm.resetFields(); await refresh(); setCarrierDetail(await (await request(`/admin/v1/products/carriers/${carrierDetail.id}`)).json()); }
-    catch (error) { showOperationError(error); }
+    if (!carrierDetail || fuelSaving) return;
+    setFuelSaving(true);
+    const carrierId = carrierDetail.id;
+    try {
+      await request(`/admin/v1/products/carriers/${carrierId}/fuel-surcharges${fuelEditing ? `/${fuelEditing.id}` : ''}`, { method: fuelEditing ? 'PATCH' : 'POST', body: JSON.stringify(value) });
+      const fuelSurcharges = await (await request(`/admin/v1/products/carriers/${carrierId}/fuel-surcharges`)).json();
+      setCarrierDetail((current: any) => current?.id === carrierId ? { ...current, fuelSurcharges } : current);
+      message.success('渠道燃油费率已保存'); fuelForm.resetFields(); setFuelEditing(null); await refresh();
+    } catch (error) { showOperationError(error); } finally { setFuelSaving(false); }
   };
   const deleteFuelSurcharge = async (surchargeId: string) => {
     if (!carrierDetail) return;
@@ -478,15 +486,15 @@ function SupplierChannels({ data, request, refresh }: Context) {
           { title: '关联', render: (_: unknown, item: any) => `服务 ${item._count?.services ?? 0} · 成本 ${item._count?.costVersions ?? 0} · 账单 ${item._count?.billImportBatches ?? 0}` },
         ]} />
         <Divider orientation="left">每周燃油附加费</Divider>
-        <Alert type="info" showIcon style={{ marginBottom: 16 }} message="费率按渠道统一生效" description="该渠道下全部供应商连接及服务共用同一费率。可按周填写起止日期，也可预先维护未来周期；日期区间不能重叠。没有命中当前日期的费率时，燃油附加费为 0。" />
-        <Card size="small" title="新增费率区间" style={{ marginBottom: 16 }}>
+        <Alert type="info" showIcon style={{ marginBottom: 16 }} message="费率按渠道统一生效" description="该渠道下全部供应商连接及服务共用同一费率。可按周填写起止日期，也可预先维护未来周期；日期区间不能重叠；每条记录独立保存，新增不会覆盖十一月份的记录。起止日期按 UTC 自然日保存；下单及重算按原下单时刻匹配对应周费率，未匹配时为 0。" />
+        <Card size="small" title={fuelEditing ? "编辑费率区间" : "新增费率区间"} style={{ marginBottom: 16 }}>
           <Form form={fuelForm} layout="vertical" onFinish={saveFuelSurcharge}>
             <Row gutter={12}>
               <Col span={8}><Form.Item name="percent" label="燃油费率" rules={[{ required: true, message: '请填写燃油费率' }, { pattern: /^\d+(\.\d{1,4})?$/, message: '最多四位小数' }]}><Input suffix="%" placeholder="例如 12.50" /></Form.Item></Col>
               <Col span={8}><Form.Item name="effectiveFrom" label="生效开始日期" rules={[{ required: true, message: '请选择开始日期' }]}><Input type="date" /></Form.Item></Col>
               <Col span={8}><Form.Item name="effectiveTo" label="生效结束日期" rules={[{ required: true, message: '请选择结束日期' }]}><Input type="date" /></Form.Item></Col>
             </Row>
-            <Button type="primary" htmlType="submit">保存燃油费率</Button>
+            <Space><Button type="primary" htmlType="submit" loading={fuelSaving}>保存燃油费率</Button>{fuelEditing && <Button disabled={fuelSaving} onClick={() => { setFuelEditing(null); fuelForm.resetFields(); }}>取消编辑</Button>}</Space>
           </Form>
         </Card>
         <Table rowKey="id" size="small" pagination={false} locale={{ emptyText: '尚未设置燃油附加费' }} dataSource={carrierDetail.fuelSurcharges ?? []} columns={[
@@ -494,7 +502,7 @@ function SupplierChannels({ data, request, refresh }: Context) {
           { title: '生效结束', dataIndex: 'effectiveTo', render: (value: string) => String(value).slice(0, 10) },
           { title: '燃油费率', dataIndex: 'percent', render: (value: string) => `${value}%` },
           { title: '当前状态', render: (_: unknown, item: any) => { const now = new Date().getTime(); const start = new Date(item.effectiveFrom).getTime(); const end = new Date(item.effectiveTo).getTime(); return <Tag color={now < start ? 'blue' : now > end ? 'default' : 'green'}>{now < start ? '未生效' : now > end ? '已失效' : '生效中'}</Tag>; } },
-          { title: '操作', render: (_: unknown, item: any) => <Button danger type="link" size="small" onClick={() => Modal.confirm({ title: '删除燃油费率', content: `将删除 ${String(item.effectiveFrom).slice(0, 10)} 至 ${String(item.effectiveTo).slice(0, 10)} 的 ${item.percent}% 费率。`, okText: '确认删除', okType: 'danger', onOk: () => deleteFuelSurcharge(item.id) })}>删除</Button> },
+          { title: '操作', render: (_: unknown, item: any) => <Space><Button type="link" size="small" disabled={fuelSaving} onClick={() => { setFuelEditing(item); fuelForm.setFieldsValue({ percent: item.percent, effectiveFrom: String(item.effectiveFrom).slice(0, 10), effectiveTo: String(item.effectiveTo).slice(0, 10) }); }}>编辑</Button><Button danger type="link" size="small" disabled={fuelSaving} onClick={() => Modal.confirm({ title: '删除燃油费率', content: `将删除 ${String(item.effectiveFrom).slice(0, 10)} 至 ${String(item.effectiveTo).slice(0, 10)} 的 ${item.percent}% 费率。`, okText: '确认删除', okType: 'danger', onOk: () => deleteFuelSurcharge(item.id) })}>删除</Button></Space> },
         ]} />
       </>}
     </Drawer>

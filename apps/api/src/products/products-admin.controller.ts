@@ -51,7 +51,9 @@ export class ProductsAdminController {
   @Get('carriers') carriers() { return this.products.carriers(); }
   @Post('carriers') createCarrier(@Body() input: CreateCarrierDto) { return this.products.createCarrier(input.name); }
   @Get('carriers/:carrierId') carrier(@Param('carrierId') carrierId: string) { return this.products.carrier(carrierId); }
+  @Get('carriers/:carrierId/fuel-surcharges') carrierFuelSurcharges(@Param('carrierId') carrierId: string) { return this.products.carrierFuelSurcharges(carrierId); }
   @Post('carriers/:carrierId/fuel-surcharges') createCarrierFuelSurcharge(@Param('carrierId') carrierId: string, @Body() input: CarrierFuelSurchargeDto) { return this.products.createCarrierFuelSurcharge(carrierId, input); }
+  @Patch('carriers/:carrierId/fuel-surcharges/:surchargeId') updateCarrierFuelSurcharge(@Param('carrierId') carrierId: string, @Param('surchargeId') surchargeId: string, @Body() input: CarrierFuelSurchargeDto) { return this.products.updateCarrierFuelSurcharge(carrierId, surchargeId, input); }
   @Delete('carriers/:carrierId/fuel-surcharges/:surchargeId') deleteCarrierFuelSurcharge(@Param('carrierId') carrierId: string, @Param('surchargeId') surchargeId: string) { return this.products.deleteCarrierFuelSurcharge(carrierId, surchargeId); }
   @Delete('carriers/:carrierId') deleteCarrier(@Param('carrierId') carrierId: string) { return this.products.deleteCarrier(carrierId); }
   @Get('suppliers') suppliers() { return this.products.suppliers(); }

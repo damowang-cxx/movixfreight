@@ -1,6 +1,7 @@
 import { surchargeLabels, SurchargeDetails } from './surcharge-management';
+import { ExclamationCircleFilled } from '@ant-design/icons';
 import { useState } from 'react';
-import { Alert, Button, Card, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
+import { Alert, Button, Card, Checkbox, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
 import { errorText } from './error-dialog';
 import { prepareBillingConfirmation, summarizeBillingConfirmations, recalculateBillingOrdersSequentially, type BillingConfirmation, type BillingRecalculationItem } from './billing-batch';
 
@@ -14,7 +15,7 @@ type BatchItem = {
   orderId: string;
   orderNo: string;
   trackingNumber?: string | null;
-  status: 'PREPARING' | 'READY' | 'CONFIRMING' | 'CONFIRMED' | 'FAILED';
+  status: 'PREPARING' | 'READY' | 'CONFIRMING' | 'CONFIRMED' | 'FAILED' | 'SKIPPED';
   error?: string;
   confirmation?: BillingConfirmation;
 };
@@ -275,7 +276,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
 
   const rows = (data.reconciliations ?? []).filter((item: any) => {
     const query = search.trim().toLowerCase();
-    const hasDifference = Number(item.costDifference ?? item.baseCostDifference ?? 0) !== 0 || Number(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg)) !== 0;
+    const hasDifference = Boolean(item.baseCostAnomaly);
     return (status === 'ALL' || status === item.status || (status === 'DIFFERENCE' && hasDifference))
       && (!customerId || item.customer?.id === customerId)
       && (!serviceId || item.service?.id === serviceId)
@@ -322,6 +323,8 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const batchWorking = batch?.phase === 'PREPARING' || batch?.phase === 'CONFIRMING';
   const readyConfirmations = (batch?.items ?? []).flatMap((item) => item.status === 'READY' && item.confirmation ? [item.confirmation] : []);
   const batchTotals = summarizeBillingConfirmations(readyConfirmations);
+  const anomalousConfirmations = readyConfirmations.filter(item => item.baseCostAnomaly);
+  const normalConfirmations = readyConfirmations.filter(item => !item.baseCostAnomaly);
   const prepareBatch = async (entries: any[]) => {
     if (!entries.length || batchWorking) return;
     const items: BatchItem[] = entries.map((item) => ({
@@ -339,7 +342,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     }
     setBatch((current) => current && { ...current, phase: 'REVIEW' });
   };
-  const confirmBatch = async () => {
+  const confirmBatch = async (onlyNormal = false) => {
     if (!batch || batch.phase !== 'REVIEW' || !readyConfirmations.length) return;
     const items = [...batch.items];
     const confirmationNote = [batch.note.trim(), `批量确认 ${batch.id}`].filter(Boolean).join('\n');
@@ -347,11 +350,12 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     for (let index = 0; index < items.length; index++) {
       const confirmation = items[index].confirmation;
       if (items[index].status !== 'READY' || !confirmation) continue;
+      if (onlyNormal && confirmation.baseCostAnomaly) { items[index] = { ...items[index], status: 'SKIPPED' }; setBatch(current => current && { ...current, items: [...items] }); continue; }
       items[index] = { ...items[index], status: 'CONFIRMING' };
       setBatch((current) => current && { ...current, items: [...items] });
       try {
         await request(`${reconciliationPath}/${confirmation.reconciliationId}/confirm`, {
-          method: 'POST', body: JSON.stringify({ finalReceivableAmount: confirmation.finalReceivableAmount, confirmationNote }),
+          method: 'POST', body: JSON.stringify({ finalReceivableAmount: confirmation.finalReceivableAmount, confirmationNote, expectedCalculatedAmount: confirmation.expectedCalculatedAmount, acknowledgeBaseCostAnomaly: confirmation.baseCostAnomaly }),
         });
         items[index] = { ...items[index], status: 'CONFIRMED' };
       } catch (error) {
@@ -365,7 +369,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       setBatch((current) => current && { ...current, items: [...items] });
     }
     setBatch((current) => current && { ...current, phase: 'DONE' });
-    setSelectedKeys(items.filter((item) => item.status === 'FAILED').map((item) => item.orderId));
+    setSelectedKeys(items.filter((item) => item.status === 'FAILED' || item.status === 'SKIPPED').map((item) => item.orderId));
     try {
       await refresh();
       if (order?.id) await load(order.id);
@@ -376,13 +380,13 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     { key: 'actual', metric: '实重', system: weight(declaredActual), supplier: weight(order.supplierActualWeightKg), delta: difference(weightDifference(order.supplierActualWeightKg, declaredActual), weight) },
     { key: 'chargeable', metric: '收费重', system: weight(order.estimatedChargeableKg), supplier: weight(order.finalChargeableWeightKg), delta: difference(weightDifference(order.finalChargeableWeightKg, order.estimatedChargeableKg), weight) },
     ...(detail.cost.components ?? []).map((component: any) => ({
-      key: component.key, metric: component.label, system: component.system == null ? '待补全规则' : money(component.system, detail.cost.systemCurrency),
+      key: component.key, metric: component.label, system: component.system == null ? (component.key === 'FUEL' ? '客户燃油按系统规则计收' : component.key === 'SURCHARGE' ? '见客户附加费明细' : '无法核对') : money(component.system, detail.cost.systemCurrency),
       supplier: money(component.supplier, source?.currency),
       delta: difference(component.difference, (value) => money(value, source?.currency)),
     })),
     {
-      key: 'cost', metric: fedex ? '对账合计（不含税）' : '未税成本',
-      system: detail.cost.incomplete ? '待补全规则' : money(detail.cost.system, detail.cost.systemCurrency),
+      key: 'cost', metric: fedex ? '账单未税费用汇总（供核实）' : '未税成本',
+      system: fedex ? '不参与基础运费异常判断' : detail.cost.incomplete ? '无法核对' : money(detail.cost.system, detail.cost.systemCurrency),
       supplier: money(detail.cost.supplier, source?.currency),
       delta: difference(detail.cost.difference, (value) => money(value, source?.currency)),
     },
@@ -399,7 +403,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
       <Select value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
         { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待收供应商账单' },
-        { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '有差异' },
+        { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '基础运费异常' },
         { value: 'CONFIRMED', label: '已确认' },
       ]} />
     </Space>
@@ -421,12 +425,12 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { key: 'clear', text: '清空选择', onSelect: () => setSelectedKeys([]) },
         ],
       }} columns={[
-      { title: '承运商运单号 / 订单号', render: (_, item: any) => <><strong>{item.carrierTrackingNumber ?? item.orderNo}</strong>{item.carrierTrackingNumber && <div>{item.orderNo}</div>}</> },
+      { title: '承运商运单号 / 订单号', render: (_, item: any) => <>{item.baseCostAnomaly && <ExclamationCircleFilled title={item.baseCostAnomalyReason ?? '基础运费异常，需会计核实'} style={{ color: '#faad14', marginRight: 6 }} />}<strong>{item.carrierTrackingNumber ?? item.orderNo}</strong>{item.carrierTrackingNumber && <div>{item.orderNo}</div>}</> },
       { title: '客户', render: (_, item: any) => item.customer?.username },
       { title: '服务', render: (_, item: any) => item.service?.name },
       { title: '下单时间', dataIndex: 'createdAt', render: (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' },
       { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.estimatedChargeableKg), weight) },
-      { title: '成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">待补全规则</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
+      { title: '基础成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">无法核对</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
       { title: '状态', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
       { title: '操作', fixed: 'right', width: 100, render: (_, item: any) => <Button size="small" disabled={busy} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button> },
     ]} />
@@ -459,29 +463,33 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       footer={batch?.phase === 'DONE'
         ? <Button type="primary" onClick={() => setBatch(null)}>完成</Button>
         : <Space><Button disabled={batchWorking} onClick={() => setBatch(null)}>返回核对</Button>
-          <Button type="primary" loading={batchWorking} disabled={batch?.phase !== 'REVIEW' || !readyConfirmations.length} onClick={() => void confirmBatch()}>
-            确认 {readyConfirmations.length} 票并调整余额
-          </Button></Space>}>
+          <Button type="primary" loading={batchWorking} disabled={batch?.phase !== 'REVIEW' || !readyConfirmations.length} onClick={() => void confirmBatch(false)}>
+            {anomalousConfirmations.length ? '仍确认全部' : '确认'} {readyConfirmations.length} 票并调整余额
+          </Button>
+          {anomalousConfirmations.length > 0 && <Button type="primary" disabled={batch?.phase !== 'REVIEW' || !normalConfirmations.length} onClick={() => void confirmBatch(true)}>仅确认无异常提单（{normalConfirmations.length}）</Button>}
+          </Space>}>
       <Typography.Paragraph>
         {batch?.phase === 'PREPARING' ? '正在读取每票重算应收。' : batch?.phase === 'DONE'
-          ? `已确认 ${batch.items.filter((item) => item.status === 'CONFIRMED').length} 票，未完成 ${batch.items.filter((item) => item.status === 'FAILED').length} 票。`
+          ? `已确认 ${batch.items.filter((item) => item.status === 'CONFIRMED').length} 票，未完成 ${batch.items.filter((item) => item.status === 'FAILED').length} 票，跳过异常 ${batch.items.filter((item) => item.status === 'SKIPPED').length} 票。`
           : '最终应收采用系统重算金额。确认后逐票补扣或退款。'}
       </Typography.Paragraph>
       {batch?.phase === 'REVIEW' && <>
+        {anomalousConfirmations.length > 0 && <Alert type="warning" showIcon message={`包含 ${anomalousConfirmations.length} 票基础运费异常提单，是否继续？`} description="可返回核实、仍确认全部，或仅确认无异常提单。旺季等账单后补费用本身不作为基础运费异常。" style={{ marginBottom: 12 }} />}
         {batchTotals.map((total) => <Typography.Paragraph key={total.currency}>
-          {total.currency} 预计补扣 {total.debit}，预计退款 {total.refund}
+          全部提单：{total.currency} 预计补扣 {total.debit}，预计退款 {total.refund}
         </Typography.Paragraph>)}
+        {anomalousConfirmations.length > 0 && summarizeBillingConfirmations(normalConfirmations).map(total => <Typography.Paragraph key={`normal-${total.currency}`}>仅无异常提单：{total.currency} 预计补扣 {total.debit}，预计退款 {total.refund}</Typography.Paragraph>)}
         <Form.Item label="确认备注"><Input.TextArea rows={2} value={batch.note} onChange={(event) => setBatch({ ...batch, note: event.target.value })} /></Form.Item>
       </>}
       <Table rowKey="orderId" size="small" dataSource={batch?.items ?? []} scroll={{ x: 740 }} pagination={{ pageSize: 15 }} columns={[
         { title: '承运商运单号 / 订单号', render: (_, item: BatchItem) => item.trackingNumber ?? item.orderNo },
         { title: '已预扣', render: (_, item: BatchItem) => item.confirmation ? money(item.confirmation.prechargedAmount, item.confirmation.currency) : '—' },
-        { title: '最终应收', render: (_, item: BatchItem) => item.confirmation ? money(item.confirmation.finalReceivableAmount, item.confirmation.currency) : '—' },
+        { title: '最终应收', render: (_, item: BatchItem) => <>{item.confirmation ? money(item.confirmation.finalReceivableAmount, item.confirmation.currency) : '—'}{item.confirmation?.baseCostAnomaly && <Tag color="warning">基础运费异常</Tag>}</> },
         { title: '补扣 / 退款', render: (_, item: BatchItem) => !item.confirmation ? '—' : item.confirmation.differenceAmount === '0.00' ? '无需调整'
           : `${item.confirmation.differenceAmount.startsWith('-') ? '退款' : '补扣'} ${item.confirmation.currency} ${item.confirmation.differenceAmount.replace('-', '')}` },
         { title: '处理结果', render: (_, item: BatchItem) => <>
           <Tag color={item.status === 'CONFIRMED' ? 'green' : item.status === 'FAILED' ? 'red' : 'blue'}>{
-            { PREPARING: '读取中', READY: '待确认', CONFIRMING: '确认中', CONFIRMED: '已确认', FAILED: '未完成' }[item.status]
+            { PREPARING: '读取中', READY: '待确认', CONFIRMING: '确认中', CONFIRMED: '已确认', FAILED: '未完成', SKIPPED: '已跳过异常提单' }[item.status]
           }</Tag>{item.error && <div>{item.error}</div>}
         </> },
       ]} />
@@ -489,7 +497,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     <Drawer width="min(900px, 100vw)" open={Boolean(detail)} title={order?.carrierTrackingNumber ?? order?.orderNo ?? '对账详情'} onClose={() => setDetail(null)}
       extra={pending && <Space>
         <Button disabled={busy} onClick={() => setAction('recalculate')}>重算费用</Button>
-        <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldValue('finalReceivableAmount', quote?.total); setAction('confirm'); }}>会计确认</Button>
+        <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldsValue({ finalReceivableAmount: quote?.total, expectedCalculatedAmount: quote?.total }); setAction('confirm'); }}>会计确认</Button>
       </Space>}>
       {order && <>
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
@@ -504,13 +512,20 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { title: '核对项', dataIndex: 'metric' }, { title: '系统', dataIndex: 'system', align: 'right' },
           { title: source?.batch.supplier.name ?? '供应商', dataIndex: 'supplier', align: 'right' }, { title: '供应商 − 系统', dataIndex: 'delta', align: 'right' },
         ]} />
-        <Typography.Paragraph className="billing-note" type="secondary">系统重量取下单录入实重和预估收费重。基础运费取按账单收费重重算的成本表结果{quote?.costVersion ? `（${quote.costVersion}）` : ''}。FedEx 对账金额由折后基础运费、燃油费和附加费组成。</Typography.Paragraph>
-        {detail.cost.message && <Alert type="warning" showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
+        <Typography.Paragraph className="billing-note" type="secondary">系统重量取下单录入实重和预估收费重。基础运费取按账单收费重重算的成本表结果{quote?.costVersion ? `（${quote.costVersion}）` : ''}。异常仅比较账单折后基础运费与系统基础成本。燃油及附加费单独列示，客户应收按下方结算明细核实。</Typography.Paragraph>
+        {detail.cost.message && <Alert type={detail.cost.baseReview?.anomaly ? "warning" : "success"} showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
+        {quote?.weightCalculation?.basis === 'BILL_AND_CURRENT_SERVICE' && <Descriptions size="small" column={2} items={[
+          { key: 'method', label: '重算取重规则', children: quote.billingMethod === 'MAX_ACTUAL_OR_VOLUMETRIC' ? '实重、体积重取大，且不低于账单收费重' : '实重计费，且不低于账单收费重' },
+          { key: 'actual', label: '本次每箱实重 kg', children: quote.weightCalculation.actualWeightsKg?.join(' / ') },
+          { key: 'volume', label: '本次每箱体积重 kg', children: quote.weightCalculation.volumetricWeightsKg?.map((v: string) => Number(v).toFixed(3)).join(' / ') || '—' },
+          { key: 'calculated', label: '重算计价收费重 kg', children: quote.calculatedChargeableWeightsKg?.join(' + ') },
+        ]} />}
         {quote?.weightRoundingStepKg && <Typography.Paragraph>
           成本表按 {quote.weightRoundingStepKg} kg 向上进位，系统重算使用收费重 {quote.calculatedChargeableWeightsKg?.join(' + ')} kg。
         </Typography.Paragraph>}
         {detail.quoteError && <Alert type="warning" showIcon message={detail.quoteError} />}
-        {quote?.surchargeItems?.length > 0 && <Card size="small" title="系统超重与尺寸附加费 · 成本及客户报价" style={{ marginBottom: 12 }}><SurchargeDetails items={quote.surchargeItems} currency={quote.currency} /></Card>}
+        <Typography.Paragraph type="secondary">客户燃油费按系统设置计算；旺季等账单新增费用默认按账单金额补收，同类系统已计费项目不重复补收。</Typography.Paragraph>
+        {quote?.surchargeItems?.length > 0 && <Card size="small" title="客户附加费结算明细（含账单后补费用）" style={{ marginBottom: 12 }}><SurchargeDetails items={quote.surchargeItems} currency={quote.currency} /></Card>}
         {fedex && <Card size="small" title="超重与尺寸费用核对" style={{ marginBottom: 12 }}>
           <Typography.Paragraph type="secondary">检测采用可匹配的账单实重和最终收费重；账单未提供的尺寸或每箱实重沿用下单数据。成本差额为账单减系统成本，客户补扣或退款仍由会计确认。</Typography.Paragraph>
           <Table size="small" rowKey="code" pagination={false} dataSource={Object.entries(surchargeLabels).map(([code, name]) => {
@@ -567,27 +582,32 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         <Divider orientation="left">客户结算</Divider>
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
           { key: 'precharged', label: '已预扣', children: money(order.prechargedAmount, order.currency) },
+          { key: 'fuelRate', label: '下单时刻匹配燃油率', children: quote?.fuelSurcharge ? `${quote.fuelSurcharge.percent}% · ${String(quote.fuelSurcharge.effectiveFrom).slice(0, 10)} 至 ${String(quote.fuelSurcharge.effectiveTo).slice(0, 10)}（UTC）` : '该下单时刻无费率，按 0 计收' },
+          { key: 'systemFuel', label: '客户燃油费（系统规则）', children: money(quote?.fuelFee, order.currency) },
           { key: 'recalculated', label: '重算应收', children: money(quote?.total, order.currency) },
           { key: 'final', label: '已确认应收', children: money(reconciliation?.finalAmount, order.currency) },
           ...(reconciliation?.differenceAmount == null ? [] : [{ key: 'delta', label: '结算差额', children: money(reconciliation.differenceAmount, order.currency) }]),
         ]} />
       </>}
     </Drawer>
-    <Modal open={action === 'recalculate'} destroyOnClose title="按账单收费重重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
+    <Modal open={action === 'recalculate'} destroyOnClose title="按当前服务配置重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       {order && <Form key={order.id} layout="vertical" initialValues={{
         boxes: order.boxes.map((box: any) => ({ boxId: box.id, finalChargeableWeightKg: box.finalChargeableWeightKg })),
       }} onFinish={submit}>
-        <Typography.Paragraph>计费时间固定为下单时间：{new Date(order.createdAt).toLocaleString('zh-CN', { hour12: false })}。按最新配置重算，原始下单费用快照保留。</Typography.Paragraph>
+        <Typography.Paragraph>计费时间固定为下单时间：{new Date(order.createdAt).toLocaleString('zh-CN', { hour12: false })}。按当前服务配置重新计算实重／体积重及进位，账单收费重作为下限；燃油费按下单时刻匹配。原始下单费用快照保留。</Typography.Paragraph>
         {order.service.measurementMethod === 'PER_BOX' ? <Form.List name="boxes">{(fields) => fields.map((field) => <div key={field.key}>
           <Form.Item name={[field.name, 'boxId']} hidden><Input /></Form.Item>
-          <Form.Item name={[field.name, 'finalChargeableWeightKg']} label={`${order.boxes[field.name]?.boxNo} · 最终收费重 kg`} rules={[{ required: true }, { pattern: /^\d+(\.\d{1,3})?$/, message: '请输入最多三位小数的重量' }]}><Input inputMode="decimal" /></Form.Item>
-        </div>)}</Form.List> : <Typography.Paragraph>整票收费重 {weight(order.finalChargeableWeightKg)}</Typography.Paragraph>}
+          <Form.Item name={[field.name, 'finalChargeableWeightKg']} label={`${order.boxes[field.name]?.boxNo} · 账单收费重 kg（下限）`} rules={[{ required: true }, { pattern: /^\d+(\.\d{1,3})?$/, message: '请输入最多三位小数的重量' }]}><Input inputMode="decimal" /></Form.Item>
+        </div>)}</Form.List> : <Typography.Paragraph>账单整票收费重（下限）{weight(order.finalChargeableWeightKg)}</Typography.Paragraph>}
+        <Typography.Paragraph>按当前配置预计使用收费重：{quote?.calculatedChargeableWeightsKg?.join(' + ') ?? '待计算'} kg。</Typography.Paragraph>
         <Button type="primary" htmlType="submit" loading={busy}>保存重算结果</Button>
       </Form>}
     </Modal>
     <Modal open={action === 'confirm'} forceRender title="确认最终应收" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       <Form form={confirmForm} layout="vertical" onFinish={submit}>
         <Typography.Paragraph>已预扣 {money(order?.prechargedAmount, order?.currency)}</Typography.Paragraph>
+        <Form.Item name="expectedCalculatedAmount" hidden><Input /></Form.Item>
+        {detail?.cost?.baseReview?.anomaly && <><Alert type="warning" showIcon message={detail.cost.baseReview.reason ?? '基础运费异常，需核实'} /><Form.Item name="acknowledgeBaseCostAnomaly" valuePropName="checked" rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请先核实并确认基础运费异常')) }]}><Checkbox>已核实基础运费异常，继续确认</Checkbox></Form.Item></>}
         <Form.Item name="finalReceivableAmount" label="最终应收金额" rules={[{ required: true }, { pattern: /^\d+(\.\d{1,2})?$/, message: '请输入最多两位小数的金额' }]}><Input inputMode="decimal" /></Form.Item>
         {confirmationDifference != null && <Typography.Paragraph>
           {confirmationDifference === 0 ? '余额无需调整' : `确认后${confirmationDifference > 0 ? '补扣' : '退款'} ${money(Math.abs(confirmationDifference), order?.currency)}`}

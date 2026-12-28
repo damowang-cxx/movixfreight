@@ -75,3 +75,13 @@ test('报价拒绝缺失箱数据、重叠等级和不存在的等级配置', as
   prisma.customerLevel.count = async () => 0;
   await assert.rejects(pricing.saveSurchargeRules('s', [rule]), /客户等级/);
 });
+
+
+test('按票重算时附加费公式使用重新取大并进位的每箱收费重', async () => {
+  const { pricing, service } = pricingFixture();
+  service.measurementMethod = 'PER_SHIPMENT';
+  service.overweightRule.rules[0].formula = '{chargeable_weight} > 48.5';
+  const result = await pricing.quote('c', 's', 'ES', ['32'], undefined, [{ weightKg: '32', lengthCm: '121', widthCm: '50', heightCm: '40', finalChargeableWeightKg: '32' }], { useProvidedChargeableWeights: true, recalculateMeasurement: true });
+  assert.deepEqual(result.calculatedChargeableWeightsKg, ['49.000']);
+  assert.equal(result.surchargePrice, '30.00');
+});

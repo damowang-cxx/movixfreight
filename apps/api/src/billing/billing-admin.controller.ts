@@ -34,6 +34,8 @@ class UploadFedExInvoiceDto {
 }
 
 class ConfirmReconciliationDto {
+  @IsOptional() @Matches(/^\d+(\.\d{1,2})?$/) expectedCalculatedAmount?: string;
+  @IsOptional() @IsBoolean() acknowledgeBaseCostAnomaly?: boolean;
   @Matches(/^\d+(\.\d{1,2})?$/) finalReceivableAmount!: string;
   @IsOptional() @IsString() confirmationNote?: string;
 }

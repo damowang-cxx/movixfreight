@@ -48,14 +48,25 @@ export class ProductsService {
     if (!carrier) throw new NotFoundException('尾程渠道不存在');
     return carrier;
   }
-  async createCarrierFuelSurcharge(carrierId: string, data: { percent: string; effectiveFrom: string; effectiveTo: string }) {
+  async carrierFuelSurcharges(carrierId: string) { return (await this.carrier(carrierId)).fuelSurcharges; }
+  createCarrierFuelSurcharge(carrierId: string, data: { percent: string; effectiveFrom: string; effectiveTo: string }) { return this.saveCarrierFuelSurcharge(carrierId, data); }
+  updateCarrierFuelSurcharge(carrierId: string, surchargeId: string, data: { percent: string; effectiveFrom: string; effectiveTo: string }) { return this.saveCarrierFuelSurcharge(carrierId, data, surchargeId); }
+  private async saveCarrierFuelSurcharge(carrierId: string, data: { percent: string; effectiveFrom: string; effectiveTo: string }, surchargeId?: string) {
     await this.carrier(carrierId);
-    const percent = Number(data.percent); if (!Number.isFinite(percent) || percent < 0) throw new BadRequestException('燃油费率必须为非负数字');
+    if (!/^\d+(\.\d{1,4})?$/.test(data.percent) || new Prisma.Decimal(data.percent).gt('9999.9999')) throw new BadRequestException('燃油费率须为非负数字，最多四位小数');
     const effectiveFrom = this.parseFuelDate(data.effectiveFrom, false); const effectiveTo = this.parseFuelDate(data.effectiveTo, true);
     if (effectiveTo < effectiveFrom) throw new BadRequestException('燃油费结束日期不能早于生效日期');
-    const overlap = await this.prisma.carrierFuelSurcharge.findFirst({ where: { carrierId, effectiveFrom: { lte: effectiveTo }, effectiveTo: { gte: effectiveFrom } }, select: { id: true } });
-    if (overlap) throw new ConflictException('该渠道已有重叠的燃油费生效区间，请调整日期后保存');
-    return this.prisma.carrierFuelSurcharge.create({ data: { carrierId, percent: data.percent, effectiveFrom, effectiveTo } });
+    try {
+      return await this.prisma.$transaction(async tx => {
+        if (surchargeId && !await tx.carrierFuelSurcharge.findFirst({ where: { id: surchargeId, carrierId } })) throw new NotFoundException('渠道燃油费记录不存在');
+        const overlap = await tx.carrierFuelSurcharge.findFirst({ where: { carrierId, ...(surchargeId ? { id: { not: surchargeId } } : {}), effectiveFrom: { lte: effectiveTo }, effectiveTo: { gte: effectiveFrom } }, select: { id: true } });
+        if (overlap) throw new ConflictException('该渠道已有重叠的燃油费生效区间，请调整日期后保存');
+        return surchargeId ? tx.carrierFuelSurcharge.update({ where: { id: surchargeId }, data: { percent: data.percent, effectiveFrom, effectiveTo } }) : tx.carrierFuelSurcharge.create({ data: { carrierId, percent: data.percent, effectiveFrom, effectiveTo } });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('燃油费率正在被其他操作修改，请刷新后重试');
+      throw error;
+    }
   }
   async deleteCarrierFuelSurcharge(carrierId: string, surchargeId: string) {
     const surcharge = await this.prisma.carrierFuelSurcharge.findFirst({ where: { id: surchargeId, carrierId }, select: { id: true } });
@@ -305,8 +316,9 @@ export class ProductsService {
   async createRemoteTemplate(data: { code: string; name: string; description?: string; rules: { countryCode: string; ruleType: 'EXACT' | 'PREFIX'; ruleValue: string }[] }) { if (!data.rules.length) throw new ConflictException('偏远地址模板至少需要一条邮编规则'); return this.prisma.remoteAreaTemplate.create({ data: { code: data.code, name: data.name, description: data.description, rules: { create: data.rules.map((rule) => ({ ...rule, countryCode: rule.countryCode.toUpperCase(), ruleValue: rule.ruleValue.toUpperCase().replaceAll(' ', '') })) } }, include: { rules: true } }); }
   async updateServiceRemoteConfig(serviceId: string, data: { remoteFeeEnabled: boolean; remoteFeeAmount?: string; remoteAreaTemplateId?: string }) { if (data.remoteFeeEnabled && (!data.remoteFeeAmount || !data.remoteAreaTemplateId)) throw new ConflictException('启用偏远费时必须设置费用金额和偏远模板'); return this.prisma.service.update({ where: { id: serviceId }, data: { remoteFeeEnabled: data.remoteFeeEnabled, remoteFeeAmount: data.remoteFeeEnabled ? data.remoteFeeAmount : null, remoteAreaTemplateId: data.remoteFeeEnabled ? data.remoteAreaTemplateId : null } }); }
   private parseFuelDate(value: string, endOfDay: boolean) {
-    const raw = value.trim(); const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}` : raw);
-    if (Number.isNaN(date.getTime())) throw new BadRequestException('燃油费生效日期无效');
+    const raw = value.trim(); const dayOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+    const date = new Date(dayOnly ? `${raw}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z` : raw);
+    if (!Number.isFinite(date.getTime()) || (dayOnly && date.toISOString().slice(0, 10) !== raw) || (!dayOnly && !/T.*(?:Z|[+-]\d{2}:\d{2})$/.test(raw))) throw new BadRequestException('燃油费生效日期无效，时间须带时区');
     return date;
   }
 }

@@ -1,3 +1,4 @@
+import { baseFreightReview, invoiceSettlement } from './invoice-settlement';
 import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { ActualDataSource, CancellationRefundStatus, CustomerStatus, FeeStatus, MeasurementMethod, Prisma, ReconciliationStatus, ShipmentStatus, SupplierBillImportStatus, SupplierBillMatchStatus, WalletLedgerType } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -250,8 +251,8 @@ export class BillingService {
     const orders = await this.prisma.order.findMany({
       where: activeOrder,
       select: {
-        id: true, orderNo: true, carrierTrackingNumber: true, currency: true, createdAt: true,
-        customer: { select: { id: true, username: true } }, service: { select: { id: true, name: true } },
+        ...reviewOrderSelect,
+        customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, name: true, measurementMethod: true } },
         estimatedChargeableKg: true, finalChargeableWeightKg: true,
         reconciliation: {
           select: {
@@ -263,18 +264,32 @@ export class BillingService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return orders.map(({ reconciliation, ...order }) => {
-      const cost = this.compareSupplierCost(reconciliation?.sourceLine, reconciliation?.recalculations[0]?.quoteSnapshot);
-      return {
+    const results: any[] = new Array(orders.length);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(4, orders.length) }, async () => {
+      while (cursor < orders.length) {
+        const index = cursor++;
+        const { reconciliation, ...order } = orders[index];
+        let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
+        if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
+          try { ({ quote } = await this.quoteReviewOrder(order, order.createdAt, [], reconciliation.sourceLine.rawData)); }
+          catch (error) { if (!(error instanceof HttpException)) throw error; quote = null; }
+        }
+      const cost = this.compareSupplierCost(reconciliation?.sourceLine, quote);
+      results[index] = {
         ...order,
+        baseCostAnomaly: reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION && cost.baseReview.anomaly,
+        baseCostAnomalyReason: cost.baseReview.reason,
         reconciliationId: reconciliation?.id,
         status: reconciliation?.status ?? 'AWAITING_INVOICE',
         finalAmount: reconciliation?.finalAmount,
-        costDifference: cost.difference,
-        costComparisonIncomplete: cost.incomplete,
-        baseCostDifference: cost.components?.[0]?.difference,
+        costDifference: cost.baseReview.difference,
+        costComparisonIncomplete: Boolean(reconciliation) && cost.baseReview.difference == null,
+        baseCostDifference: cost.baseReview.difference,
       };
-    });
+      }
+    }));
+    return results;
   }
 
   async getReconciliationOrder(orderId: string) {
@@ -294,12 +309,12 @@ export class BillingService {
     const { reconciliation, ...detail } = order;
     let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
     let quoteError: string | undefined;
-    if (!quote && reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
+    if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
       try {
         ({ quote } = await this.quoteReviewOrder(order, order.createdAt, [], reconciliation.sourceLine.rawData));
       } catch (error) {
         if (!(error instanceof HttpException)) throw error;
-        quoteError = error.message;
+        quote = null; quoteError = error.message;
       }
     }
     return {
@@ -386,7 +401,8 @@ export class BillingService {
     };
     // Recalculation uses current configuration, dated at the original order timestamp.
     // The original order fee snapshots remain an audit record, not a pricing override.
-    const quote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box, index) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: actualWeight(box), finalChargeableWeightKg: order.service.measurementMethod === MeasurementMethod.PER_BOX ? weights[index] : order.boxes.length === 1 ? weights[0] : box.finalChargeableWeightKg?.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true });
+    const systemQuote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box, index) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: actualWeight(box), finalChargeableWeightKg: order.service.measurementMethod === MeasurementMethod.PER_BOX ? weights[index] : order.boxes.length === 1 ? weights[0] : box.finalChargeableWeightKg?.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true, recalculateMeasurement: true });
+    const quote = invoiceSettlement(systemQuote, rawData);
     if (quote.currency !== order.currency) throw new ConflictException('重算币种与订单币种不同，请核对成本表');
     return { weights, quote };
   }
@@ -407,7 +423,7 @@ export class BillingService {
     });
   }
 
-  async confirmReconciliation(reconciliationId: string, input: { finalReceivableAmount: string; confirmationNote?: string }, confirmedById: string) {
+  async confirmReconciliation(reconciliationId: string, input: { finalReceivableAmount: string; confirmationNote?: string; expectedCalculatedAmount?: string; acknowledgeBaseCostAnomaly?: boolean }, confirmedById: string) {
     const finalAmount = new Prisma.Decimal(input.finalReceivableAmount);
     return this.prisma.$transaction(async (tx) => {
       const reconciliation = await tx.orderReconciliation.findUnique({
@@ -425,13 +441,12 @@ export class BillingService {
       const wallet = reconciliation.order.customer.wallets.find((item) => item.currency === reconciliation.currency);
       if (!wallet) throw new NotFoundException('客户对应币种的钱包不存在');
 
-      if (this.isFedExLine(reconciliation.sourceLine.rawData) && !reconciliation.recalculations.length) {
-        const asOfDate = reconciliation.order.createdAt;
-        const priced = await this.quoteReviewOrder(reconciliation.order, asOfDate, [], reconciliation.sourceLine.rawData).catch((error) => {
-          if (!(error instanceof HttpException)) throw error;
-          return null;
-        });
-        if (priced) await this.saveRecalculation(tx, reconciliation, asOfDate, priced, confirmedById);
+      if (this.isFedExLine(reconciliation.sourceLine.rawData)) {
+        const priced = await this.quoteReviewOrder(reconciliation.order, reconciliation.order.createdAt, [], reconciliation.sourceLine.rawData);
+        if (input.expectedCalculatedAmount == null || !new Prisma.Decimal(input.expectedCalculatedAmount).eq(priced.quote.total)) throw new ConflictException('应收金额已更新，请刷新账单后重新确认');
+        const review = baseFreightReview(reconciliation.sourceLine.rawData, reconciliation.currency, priced.quote);
+        if (review.anomaly && !input.acknowledgeBaseCostAnomaly) throw new ConflictException('基础运费存在异常，需会计明确确认后继续');
+        await this.saveRecalculation(tx, reconciliation, reconciliation.order.createdAt, priced, confirmedById);
       }
 
       const difference = finalAmount.minus(reconciliation.prechargedAmount);
@@ -522,15 +537,16 @@ export class BillingService {
   private compareSupplierCost(line: { rawData: Prisma.JsonValue; supplierFinalCost: Prisma.Decimal | null; currency: string | null } | undefined, quote: unknown) {
     const priced = quote as { currency?: string; supplierTotalCost?: string; supplierBaseFreight?: string } | null;
     const breakdown = fedexFeeBreakdown(line?.rawData);
+    const baseReview = baseFreightReview(line?.rawData, line?.currency, priced);
     const supplier = line && this.isFedExLine(line.rawData) ? line.supplierFinalCost : null;
     if (breakdown) {
       const base = priced?.supplierBaseFreight ?? null;
       return {
-        supplier: breakdown.total, system: null, systemCurrency: priced?.currency, difference: null,
+        baseReview, supplier: breakdown.total, system: null, systemCurrency: priced?.currency, difference: null,
         incomplete: true,
         message: breakdown.items.some((fee) => fee.category === 'UNKNOWN')
           ? '账单存在待分类费用，请核实原始费用名称后核对。'
-          : '系统供应商燃油费、旺季及其他附加费规则待补全；超重与尺寸费用请在下方逐项核对。',
+          : baseReview.anomaly ? baseReview.reason : '基础运费一致；客户燃油按系统设置，账单后补附加费在会计确认时结算。',
         components: [
           {
             key: 'BASE', label: '基础运费（折后）', supplier: breakdown.baseFreight, system: base,
@@ -543,7 +559,7 @@ export class BillingService {
     }
     const system = priced?.supplierTotalCost ?? null;
     return {
-      supplier: supplier?.toFixed(2) ?? null, system, systemCurrency: priced?.currency,
+      baseReview, supplier: supplier?.toFixed(2) ?? null, system, systemCurrency: priced?.currency,
       difference: supplier && system != null && line?.currency === priced?.currency ? supplier.minus(system).toFixed(2) : null,
       incomplete: false, message: null, components: null,
     };

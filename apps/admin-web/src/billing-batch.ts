@@ -7,6 +7,9 @@ export type BillingConfirmation = {
   prechargedAmount: string;
   finalReceivableAmount: string;
   differenceAmount: string;
+  baseCostAnomaly: boolean;
+  baseCostAnomalyReason?: string | null;
+  expectedCalculatedAmount: string;
 };
 
 function cents(value: string): bigint {
@@ -26,7 +29,8 @@ export function prepareBillingConfirmation(detail: any): BillingConfirmation {
   if (!order || order.shipmentStatus === 'CANCELLED' || order.feeStatus === 'REFUNDED') throw new Error('订单已取消或已退款');
   if (reconciliation?.status !== 'PENDING_FINANCE_CONFIRMATION') throw new Error('账单当前处于非待确认状态，请刷新列表');
   if (order.currency !== reconciliation.currency) throw new Error('订单与对账币种不一致');
-  const final = reconciliation.recalculations?.[0]?.calculatedAmount ?? detail.quote?.total;
+  if (detail.quoteError) throw new Error(detail.quoteError);
+  const final = detail.quote?.invoiceSettlementVersion === 1 ? detail.quote.total : reconciliation.recalculations?.[0]?.calculatedAmount ?? detail.quote?.total;
   if (final == null) throw new Error(detail.quoteError ?? '缺少有效重算应收，请先在详情中重算费用');
   const finalCents = cents(String(final));
   const prechargedCents = cents(String(reconciliation.prechargedAmount));
@@ -35,6 +39,9 @@ export function prepareBillingConfirmation(detail: any): BillingConfirmation {
     trackingNumber: order.carrierTrackingNumber, currency: reconciliation.currency,
     prechargedAmount: amount(prechargedCents), finalReceivableAmount: amount(finalCents),
     differenceAmount: amount(finalCents - prechargedCents),
+    expectedCalculatedAmount: String(detail.quote?.total ?? final),
+    baseCostAnomaly: Boolean(detail.cost?.baseReview?.anomaly),
+    baseCostAnomalyReason: detail.cost?.baseReview?.reason,
   };
 }
 
