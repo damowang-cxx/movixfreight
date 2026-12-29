@@ -49,7 +49,8 @@ test('历史导入的原始费用可直接分类，供应商费用与客户燃�
     rawData, currency: 'EUR', supplierFinalCost: new Prisma.Decimal('17.46'),
   }, { currency: 'EUR', supplierBaseFreight: '8.00', supplierTotalCost: '8.50', fuelFee: '99.00' });
   assert.equal(cost.components[0].difference, '0.99');
-  assert.equal(cost.components[1].system, null);
+  assert.equal(cost.components[1].system, '99.00');
+  assert.equal(cost.components[1].difference, null);
   assert.equal(cost.components[2].system, null);
   assert.equal(cost.system, null);
   assert.equal(cost.difference, null);

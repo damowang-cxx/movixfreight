@@ -63,7 +63,7 @@ export class BillingService {
         recalculations: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 },
       },
     });
-    if (!records.length) throw new BadRequestException('当前筛选范围没有已确认提单');
+    if (!records.length) throw new BadRequestException('当前筛选范围没有已出账提单');
     if (records.length > 20000) throw new BadRequestException('单次最多导出 20000 票，请缩小日期范围或选择客户');
     const countries = await this.prisma.country.findMany({ select: { code: true, chineseName: true } });
     return buildCustomerBill(records, new Map(countries.map(country => [country.code, country.chineseName])), filter);
@@ -299,6 +299,7 @@ export class BillingService {
       where: { id: orderId, ...activeOrder },
       select: {
         ...reviewOrderSelect,
+        feeLines: { where: { feeType: 'RECONCILIATION_REOPEN' }, orderBy: { createdAt: 'desc' }, take: 10, select: { id: true, createdAt: true, snapshot: true } },
         reconciliation: {
           include: {
             sourceLine: { include: { batch: { select: { id: true, originalFilename: true, currency: true, supplier: { select: { name: true } } } } } },
@@ -308,7 +309,7 @@ export class BillingService {
       },
     });
     if (!order) throw new NotFoundException('有效订单不存在');
-    const { reconciliation, ...detail } = order;
+    const { reconciliation, feeLines, ...detail } = order;
     let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
     let quoteError: string | undefined;
     if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
@@ -320,7 +321,7 @@ export class BillingService {
       }
     }
     return {
-      order: detail, reconciliation, quote, quoteError,
+      order: detail, reconciliation, quote, quoteError, reopenHistory: feeLines ?? [],
       systemChargeableWeightKg: reconciliationChargeableWeight(quote),
       supplierFeeBreakdown: fedexFeeBreakdown(reconciliation?.sourceLine.rawData),
       cost: this.compareSupplierCost(reconciliation?.sourceLine, quote),
@@ -459,9 +460,10 @@ export class BillingService {
       const difference = finalAmount.minus(reconciliation.prechargedAmount);
       const ledgerAmount = difference.greaterThan(0) ? difference.negated() : difference.abs();
       const balanceAfter = wallet.balance.plus(ledgerAmount);
+      let settlementLedgerId: string | null = null;
       if (!difference.isZero()) {
         await tx.customerWallet.update({ where: { id: wallet.id }, data: { balance: balanceAfter, version: { increment: 1 } } });
-        await tx.walletLedger.create({
+        const settlementLedger = await tx.walletLedger.create({
           data: {
             ledgerNo: this.number('LED'),
             walletId: wallet.id,
@@ -474,6 +476,7 @@ export class BillingService {
             operatorId: confirmedById,
           },
         });
+        settlementLedgerId = settlementLedger.id;
         await this.balanceAlerts.evaluateInTransaction(tx, { customerId: reconciliation.order.customerId, customerNo: reconciliation.order.customer.customerNo, username: reconciliation.order.customer.username, walletId: wallet.id, currency: wallet.currency, balance: balanceAfter });
       }
       const balances = reconciliation.order.customer.wallets.map((item) => item.id === wallet.id ? balanceAfter : item.balance);
@@ -486,7 +489,7 @@ export class BillingService {
           finalReceivableAmount: finalAmount,
           feeStatus: FeeStatus.RECONCILED,
           feeLines: { create: { feeType: 'FINAL_RECEIVABLE', amount: finalAmount, currency: reconciliation.currency, isFinal: true, snapshot: {
-            reconciliationId, confirmationNote: input.confirmationNote?.trim() || null,
+            reconciliationId, confirmationNote: input.confirmationNote?.trim() || null, settlementLedgerId,
             ...(confirmedCalculation?.quoteSnapshot ? { settlementSnapshotVersion: 1, recalculationId: confirmedCalculation.id,
               asOfDate: confirmedCalculation.asOfDate.toISOString(), quoteSnapshot: confirmedCalculation.quoteSnapshot } : {}),
           } } },
@@ -498,6 +501,80 @@ export class BillingService {
       });
       return { reconciliation: updated, differenceAmount: difference, walletBalance: balanceAfter };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async reopenReconciliation(reconciliationId: string, input: { reason: string; expectedConfirmedAt: string }, reopenedById: string) {
+    const reason = input.reason?.trim();
+    if (!reason || reason.length > 1000) throw new BadRequestException('请填写打回原因，最多 1000 字');
+    const expectedConfirmedAt = new Date(input.expectedConfirmedAt);
+    if (!Number.isFinite(expectedConfirmedAt.getTime())) throw new BadRequestException('缺少有效的原确认时间，请刷新账单');
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const record = await tx.orderReconciliation.findUnique({ where: { id: reconciliationId }, include: {
+          order: { include: { customer: { include: { wallets: true } }, feeLines: { where: { feeType: 'FINAL_RECEIVABLE', isFinal: true } } } },
+        } });
+        if (!record) throw new NotFoundException('对账记录不存在');
+        if (record.status !== ReconciliationStatus.CONFIRMED) throw new ConflictException('只有已出账的账单可以打回重审，请刷新状态');
+        if (!record.confirmedAt || record.confirmedAt.getTime() !== expectedConfirmedAt.getTime()) throw new ConflictException('账单确认记录已更新，请刷新后重试');
+        const order = record.order;
+        if (order.shipmentStatus === ShipmentStatus.CANCELLED || order.feeStatus === FeeStatus.REFUNDED) throw new ConflictException('已取消或已退款订单不能打回重审');
+        if (order.feeStatus !== FeeStatus.RECONCILED || record.finalAmount == null || order.finalReceivableAmount == null || !order.finalReceivableAmount.eq(record.finalAmount) || order.currency !== record.currency) throw new ConflictException('订单结算状态或金额不一致，请先核实');
+        const wallet = order.customer.wallets.find(item => item.currency === record.currency);
+        if (!wallet) throw new NotFoundException('客户对应币种的钱包不存在');
+        const adjustment = record.finalAmount.minus(record.prechargedAmount);
+        if (record.differenceAmount == null || !record.differenceAmount.eq(adjustment)) throw new ConflictException('原结算差额不一致，请先核实');
+        const finalLines = order.feeLines;
+        if (finalLines.length !== 1 || !finalLines[0]!.amount.eq(record.finalAmount) || finalLines[0]!.currency !== record.currency) throw new ConflictException('原结算快照不一致，请先核实');
+        const snapshot = finalLines[0]!.snapshot as { settlementLedgerId?: string | null } | null;
+        const ledgers = await tx.walletLedger.findMany({ where: { walletId: wallet.id, relatedOrderId: order.id,
+          type: { in: [WalletLedgerType.RECONCILIATION_DEBIT, WalletLedgerType.RECONCILIATION_REFUND, WalletLedgerType.REVERSAL] } } });
+        const reversed = new Set(ledgers.filter(item => item.type === WalletLedgerType.REVERSAL).map(item => item.reversalOfId));
+        const active = ledgers.filter(item => item.type !== WalletLedgerType.REVERSAL && !reversed.has(item.id));
+        const original = active[0];
+        const ledgerValid = adjustment.isZero() ? active.length === 0 : active.length === 1
+          && original!.amount.eq(adjustment.negated())
+          && original!.type === (adjustment.gt(0) ? WalletLedgerType.RECONCILIATION_DEBIT : WalletLedgerType.RECONCILIATION_REFUND)
+          && (snapshot?.settlementLedgerId == null || snapshot.settlementLedgerId === original!.id);
+        if (!ledgerValid) throw new ConflictException('原补扣或退款流水不一致，请先核实，未调整余额');
+        const balanceAfter = wallet.balance.plus(adjustment);
+        let reversalLedgerId: string | null = null;
+        if (!adjustment.isZero()) {
+          await tx.customerWallet.update({ where: { id: wallet.id }, data: { balance: balanceAfter, version: { increment: 1 } } });
+          const reversal = await tx.walletLedger.create({ data: {
+            ledgerNo: this.number('LED'), walletId: wallet.id, relatedOrderId: order.id,
+            type: WalletLedgerType.REVERSAL, reversalOfId: original!.id, amount: adjustment,
+            balanceBefore: wallet.balance, balanceAfter, operatorId: reopenedById,
+            reason: `订单 ${order.orderNo} 对账打回重审：${reason}`,
+          } });
+          reversalLedgerId = reversal.id;
+          await this.balanceAlerts.evaluateInTransaction(tx, { customerId: order.customerId, customerNo: order.customer.customerNo, username: order.customer.username, walletId: wallet.id, currency: wallet.currency, balance: balanceAfter });
+        }
+        if (order.customer.status !== CustomerStatus.FROZEN) {
+          const balances = order.customer.wallets.map(item => item.id === wallet.id ? balanceAfter : item.balance);
+          await tx.customer.update({ where: { id: order.customerId }, data: { status: balances.some(balance => balance.lt(0)) ? CustomerStatus.ARREARS : CustomerStatus.NORMAL } });
+        }
+        const reopenedAt = new Date();
+        // Keep the original final snapshot and ledger as history; retire their current status atomically.
+        await tx.orderFeeLine.update({ where: { id: finalLines[0]!.id }, data: { isFinal: false } });
+        await tx.order.update({ where: { id: order.id }, data: { feeStatus: FeeStatus.RECONCILIATION_PENDING, finalReceivableAmount: null,
+          feeLines: { create: { feeType: 'RECONCILIATION_REOPEN', amount: adjustment, currency: record.currency, snapshot: {
+            version: 1, reconciliationId, reason, reopenedById, reopenedAt: reopenedAt.toISOString(),
+            previousFinalAmount: record.finalAmount.toFixed(2), previousDifferenceAmount: adjustment.toFixed(2),
+            previousConfirmedAt: record.confirmedAt.toISOString(), previousConfirmedById: record.confirmedById,
+            previousConfirmationNote: record.confirmationNote, previousFinalFeeLineId: finalLines[0]!.id,
+            settlementLedgerId: original?.id ?? null, reversalLedgerId,
+          } } },
+        } });
+        const reconciliation = await tx.orderReconciliation.update({ where: { id: reconciliationId }, data: {
+          status: ReconciliationStatus.PENDING_FINANCE_CONFIRMATION, finalAmount: null, differenceAmount: null,
+          confirmedAt: null, confirmedById: null, confirmationNote: null,
+        } });
+        return { reconciliation, walletAdjustment: adjustment, walletBalance: balanceAfter };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && ['P2034', 'P2002'].includes(error.code)) throw new ConflictException('账单或余额已更新，请刷新后重试');
+      throw error;
+    }
   }
 
   private matchRow(row: ImportedRow, input: Pick<CreateImportInput, 'supplierId' | 'channelId' | 'currency'>, order: MatchOrder | undefined, fedex: boolean): Prisma.SupplierBillImportLineCreateWithoutBatchInput {

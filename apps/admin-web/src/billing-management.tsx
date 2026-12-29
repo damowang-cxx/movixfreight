@@ -34,7 +34,7 @@ const matchLabels: Record<string, string> = {
   MATCHED: '已匹配', UNMATCHED: '未匹配', CHANNEL_MISMATCH: '连接不一致', ALREADY_RECONCILING: '已有对账记录', APPLIED: '已应用',
 };
 const reviewLabels: Record<string, string> = {
-  AWAITING_INVOICE: '待收供应商账单', PENDING_FINANCE_CONFIRMATION: '待会计核对', CONFIRMED: '已确认', REJECTED: '已驳回',
+  AWAITING_INVOICE: '待供应商账单', PENDING_FINANCE_CONFIRMATION: '待会计核对', CONFIRMED: '已出账', REJECTED: '已驳回',
 };
 const statusColor: Record<string, string> = {
   MATCHED: 'blue', PARTIALLY_MATCHED: 'gold', APPLIED: 'green', UNMATCHED: 'gold', CHANNEL_MISMATCH: 'volcano',
@@ -232,7 +232,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const [detail, setDetail] = useState<any>(null);
   const [opening, setOpening] = useState('');
   const [busy, setBusy] = useState(false);
-  const [action, setAction] = useState<'recalculate' | 'confirm' | null>(null);
+  const [action, setAction] = useState<'recalculate' | 'confirm' | 'reopen' | null>(null);
   const [status, setStatus] = useState('ALL');
   const [search, setSearch] = useState('');
   const [customerId, setCustomerId] = useState<string>();
@@ -259,16 +259,16 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     ? (Math.round(Number(finalReceivable) * 100) - Math.round(Number(order?.prechargedAmount ?? 0) * 100)) / 100 : null;
 
   const load = async (id: string) => setDetail(await (await request(`/admin/v1/billing/reconciliation-orders/${id}`)).json());
-  const open = async (id: string) => {
+  const open = async (id: string, nextAction?: 'reopen') => {
     setOpening(id);
-    try { await load(id); } catch (error) { notice.error(errorText(error)); } finally { setOpening(''); }
+    try { await load(id); if (nextAction) setAction(nextAction); } catch (error) { notice.error(errorText(error)); } finally { setOpening(''); }
   };
   const submit = async (value: any) => {
     if (!action || !reconciliation) return;
     setBusy(true);
     try {
       await request(`${reconciliationPath}/${reconciliation.id}/${action}`, { method: 'POST', body: JSON.stringify(value) });
-      notice.success(action === 'recalculate' ? '已保存重算结果' : '会计已确认最终应收');
+      notice.success(action === 'recalculate' ? '已保存重算结果' : action === 'reopen' ? '已撤销上次结算，打回待会计核对' : '会计已确认，账单已出账');
       setAction(null);
       await load(order.id);
       await refresh();
@@ -403,9 +403,9 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务" style={{ minWidth: 180 }}
         value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
       <Select value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
-        { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待收供应商账单' },
+        { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待供应商账单' },
         { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '基础运费异常' },
-        { value: 'CONFIRMED', label: '已确认' },
+        { value: 'CONFIRMED', label: '已出账' },
       ]} />
     </Space>
     <Space wrap style={{ display: 'flex', marginBottom: 12 }}>
@@ -433,10 +433,10 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.systemChargeableWeightKg), weight) },
       { title: '基础成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">无法核对</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
       { title: '状态', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
-      { title: '操作', fixed: 'right', width: 100, render: (_, item: any) => <Button size="small" disabled={busy} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button> },
+      { title: '操作', fixed: 'right', width: 190, render: (_, item: any) => <Space><Button size="small" disabled={busy || Boolean(batch) || Boolean(opening)} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button>{item.status === 'CONFIRMED' && <Button size="small" danger disabled={busy || Boolean(batch) || Boolean(opening)} onClick={() => void open(item.id, 'reopen')}>打回重审</Button>}</Space> },
     ]} />
     <Modal title="导出客户账单" open={exportOpen} footer={null} onCancel={() => { if (!exportBusy) setExportOpen(false); }} closable={!exportBusy} maskClosable={!exportBusy}>
-      <Typography.Paragraph type="secondary">仅导出已确认、未取消的提单。可只选日期、只选客户，或同时设置；导出范围以本窗口为准。附加费按客户实际收费项目动态增加列。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">仅导出已出账、未取消的提单。可只选日期、只选客户，或同时设置；导出范围以本窗口为准。附加费按客户实际收费项目动态增加列。</Typography.Paragraph>
       <Form form={exportForm} layout="vertical" onFinish={exportCustomerBill}>
         <Form.Item name="customerId" label="客户"><Select allowClear showSearch optionFilterProp="label" placeholder="全部客户" options={(data.customers ?? []).map((item: any) => ({ value: item.id, label: item.username }))} /></Form.Item>
         <Space align="start">
@@ -471,7 +471,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           </Space>}>
       <Typography.Paragraph>
         {batch?.phase === 'PREPARING' ? '正在读取每票重算应收。' : batch?.phase === 'DONE'
-          ? `已确认 ${batch.items.filter((item) => item.status === 'CONFIRMED').length} 票，未完成 ${batch.items.filter((item) => item.status === 'FAILED').length} 票，跳过异常 ${batch.items.filter((item) => item.status === 'SKIPPED').length} 票。`
+          ? `已出账 ${batch.items.filter((item) => item.status === 'CONFIRMED').length} 票，未完成 ${batch.items.filter((item) => item.status === 'FAILED').length} 票，跳过异常 ${batch.items.filter((item) => item.status === 'SKIPPED').length} 票。`
           : '最终应收采用系统重算金额。确认后逐票补扣或退款。'}
       </Typography.Paragraph>
       {batch?.phase === 'REVIEW' && <>
@@ -490,7 +490,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           : `${item.confirmation.differenceAmount.startsWith('-') ? '退款' : '补扣'} ${item.confirmation.currency} ${item.confirmation.differenceAmount.replace('-', '')}` },
         { title: '处理结果', render: (_, item: BatchItem) => <>
           <Tag color={item.status === 'CONFIRMED' ? 'green' : item.status === 'FAILED' ? 'red' : 'blue'}>{
-            { PREPARING: '读取中', READY: '待确认', CONFIRMING: '确认中', CONFIRMED: '已确认', FAILED: '未完成', SKIPPED: '已跳过异常提单' }[item.status]
+            { PREPARING: '读取中', READY: '待确认', CONFIRMING: '确认中', CONFIRMED: '已出账', FAILED: '未完成', SKIPPED: '已跳过异常提单' }[item.status]
           }</Tag>{item.error && <div>{item.error}</div>}
         </> },
       ]} />
@@ -499,7 +499,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       extra={pending && <Space>
         <Button disabled={busy} onClick={() => setAction('recalculate')}>重算费用</Button>
         <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldsValue({ finalReceivableAmount: quote?.total, expectedCalculatedAmount: quote?.total }); setAction('confirm'); }}>会计确认</Button>
-      </Space>}>
+      </Space> || (reconciliation?.status === 'CONFIRMED' && <Button danger disabled={busy || Boolean(batch)} onClick={() => setAction('reopen')}>打回重审</Button>)}>
       {order && <>
         <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
           { key: 'order', label: '系统订单', children: order.orderNo },
@@ -509,6 +509,10 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           ...(source ? [{ key: 'source', label: '账单来源', span: 3, children: <>{source.batch.originalFilename} · 第 {source.lineNo} 行{raw?.invoiceNumber && <> · 发票 {raw.invoiceNumber}</>}</> }] : []),
         ]} />
         {!reconciliation && <Alert type="info" showIcon message="该提单正在等待供应商账单" />}
+        {detail.reopenHistory?.length > 0 && <Collapse style={{ marginBottom: 12 }} items={[{ key: 'reopen-history', label: `打回重审记录（最近 ${detail.reopenHistory.length} 次）`, children: detail.reopenHistory.map((event: any) => <Typography.Paragraph key={event.id}>
+          {new Date(event.createdAt).toLocaleString('zh-CN', { hour12: false })} · {event.snapshot.reason}
+          <br /><Typography.Text type="secondary">原确认应收 {money(event.snapshot.previousFinalAmount, order.currency)}；结算余额撤销调整 {money(event.snapshot.previousDifferenceAmount, order.currency)}。</Typography.Text>
+        </Typography.Paragraph>) }]} />}
         <Divider orientation="left">重量与成本</Divider>
         <Table rowKey="key" size="small" pagination={false} scroll={{ x: 480 }} dataSource={comparisons} columns={[
           { title: '核对项', dataIndex: 'metric' }, { title: '系统', dataIndex: 'system', align: 'right' },
@@ -572,7 +576,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { key: 'fuelRate', label: '下单时刻匹配燃油率', children: quote?.fuelSurcharge ? `${quote.fuelSurcharge.percent}% · ${String(quote.fuelSurcharge.effectiveFrom).slice(0, 10)} 至 ${String(quote.fuelSurcharge.effectiveTo).slice(0, 10)}（UTC）` : '该下单时刻无费率，按 0 计收' },
           { key: 'systemFuel', label: '客户燃油费（系统规则）', children: money(quote?.fuelFee, order.currency) },
           { key: 'recalculated', label: '重算应收', children: money(quote?.total, order.currency) },
-          { key: 'final', label: '已确认应收', children: money(reconciliation?.finalAmount, order.currency) },
+          { key: 'final', label: '已出账应收', children: money(reconciliation?.finalAmount, order.currency) },
           ...(reconciliation?.differenceAmount == null ? [] : [{ key: 'delta', label: '结算差额', children: money(reconciliation.differenceAmount, order.currency) }]),
         ]} />
       </>}
@@ -602,6 +606,18 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         <Form.Item name="confirmationNote" label="确认备注"><Input.TextArea rows={3} /></Form.Item>
         <Button type="primary" htmlType="submit" loading={busy}>确认并调整余额</Button>
       </Form>
+    </Modal>
+    <Modal open={action === 'reopen'} destroyOnHidden title="打回重审" zIndex={1200} footer={null} closable={!busy} maskClosable={!busy} onCancel={() => { if (!busy) setAction(null); }}>
+      {reconciliation?.status === 'CONFIRMED' && <Form key={`${reconciliation.id}-${reconciliation.confirmedAt}`} layout="vertical" initialValues={{ expectedConfirmedAt: reconciliation.confirmedAt }} onFinish={submit}>
+        <Alert type="warning" showIcon message="将撤销上次结算并恢复待会计核对" description="原补扣或退款会通过反向流水撤销，原预扣保留。重审期间不能导出客户账单；核实后可重算并重新确认。" style={{ marginBottom: 16 }} />
+        <Typography.Paragraph>提单：{order?.carrierTrackingNumber ?? order?.orderNo} · {order?.customer?.username}</Typography.Paragraph>
+        <Typography.Paragraph>原确认应收 {money(reconciliation.finalAmount, order?.currency)}，原预扣 {money(order?.prechargedAmount, order?.currency)}。
+          {Number(reconciliation.differenceAmount) === 0 ? ' 本次余额无需调整。' : ` 本次撤销结算将${Number(reconciliation.differenceAmount) > 0 ? '退回余额' : '扣回原退款'} ${money(Math.abs(Number(reconciliation.differenceAmount)), order?.currency)}。`}
+        </Typography.Paragraph>
+        <Form.Item name="expectedConfirmedAt" hidden><Input /></Form.Item>
+        <Form.Item name="reason" label="打回原因" rules={[{ required: true, whitespace: true, message: '请填写打回原因' }, { max: 1000, message: '最多填写1000字' }]}><Input.TextArea rows={3} maxLength={1000} showCount /></Form.Item>
+        <Button danger type="primary" htmlType="submit" loading={busy}>打回重审并撤销结算</Button>
+      </Form>}
     </Modal>
   </section>;
 }

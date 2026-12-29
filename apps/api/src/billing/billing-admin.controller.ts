@@ -3,7 +3,7 @@ import type { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { AdminRole, Currency } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsObject, IsOptional, IsString, Matches, Min, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsObject, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
 import { CurrentUser, RequireAdminRoles } from '../auth/decorators';
 import type { AuthPrincipal } from '../auth/auth.types';
 import { BillingService } from './billing.service';
@@ -38,6 +38,10 @@ class ConfirmReconciliationDto {
   @IsOptional() @IsBoolean() acknowledgeBaseCostAnomaly?: boolean;
   @Matches(/^\d+(\.\d{1,2})?$/) finalReceivableAmount!: string;
   @IsOptional() @IsString() confirmationNote?: string;
+}
+class ReopenReconciliationDto {
+  @IsString() @Matches(/\S/) @MaxLength(1000) reason!: string;
+  @IsDateString() expectedConfirmedAt!: string;
 }
 class RecalculationBoxDto { @IsString() boxId!: string; @Matches(/^\d+(\.\d{1,3})?$/) finalChargeableWeightKg!: string; }
 class RecalculateReconciliationDto { @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => RecalculationBoxDto) boxes?: RecalculationBoxDto[]; }
@@ -116,5 +120,10 @@ export class BillingAdminController {
   @Post('reconciliations/:reconciliationId/confirm')
   confirmReconciliation(@Param('reconciliationId') reconciliationId: string, @Body() input: ConfirmReconciliationDto, @CurrentUser() operator: AuthPrincipal) {
     return this.billing.confirmReconciliation(reconciliationId, input, operator.sub);
+  }
+
+  @Post('reconciliations/:reconciliationId/reopen')
+  reopenReconciliation(@Param('reconciliationId') reconciliationId: string, @Body() input: ReopenReconciliationDto, @CurrentUser() operator: AuthPrincipal) {
+    return this.billing.reopenReconciliation(reconciliationId, input, operator.sub);
   }
 }

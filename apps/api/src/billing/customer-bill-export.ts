@@ -54,7 +54,7 @@ export function buildCustomerBill(records: any[], countries: Map<string, string>
     const confirmed = lines.find((line: any) => line.feeType === 'FINAL_RECEIVABLE' && line.isFinal && line.snapshot?.settlementSnapshotVersion === 1 && line.snapshot.reconciliationId === record.id)?.snapshot;
     const recalculation = confirmed ?? record.recalculations?.[0];
     const quote = recalculation?.quoteSnapshot;
-    if (confirmed && (confirmed.quoteSnapshot == null || reconciliationChargeableWeight(confirmed.quoteSnapshot) == null)) throw new BadRequestException('已确认账单的结算快照缺少有效收费重，请核实后导出');
+    if (confirmed && (confirmed.quoteSnapshot == null || reconciliationChargeableWeight(confirmed.quoteSnapshot) == null)) throw new BadRequestException('已出账账单的结算快照缺少有效收费重，请核实后导出');
     const extras = new Map<string, Prisma.Decimal>();
     const add = (name: string, amount: any) => { const value = d(amount); if (!value.isZero()) extras.set(name, (extras.get(name) ?? d(0)).plus(value)); };
     let base: Prisma.Decimal | null = null; let fuel: Prisma.Decimal | null = null; let fuelPercent: any = null;
@@ -101,7 +101,7 @@ export function buildCustomerBill(records: any[], countries: Map<string, string>
   const book = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book, sheet, '客户账单');
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
     ['项目', '说明'], ['筛选口径', `${filter.dateField === 'CONFIRMED' ? '对账确认时间' : '下单时间'}，${timeZone}`], ['日期范围', `${filter.startDate ?? '不限'} 至 ${filter.endDate ?? '不限'}（含结束日）`],
-    ['提单范围', '仅已确认且未取消的提单；每票一行。'], ['尺寸和重量', '尺寸 cm，体积 m³，实重与收费重 kg；多件的长宽高按相同箱序逐行列出。收费重及费用优先采用会计确认时保存的重算快照，多箱收费重为各箱计价重量之和。'],
+    ['提单范围', '仅已出账且未取消的提单；每票一行。'], ['尺寸和重量', '尺寸 cm，体积 m³，实重与收费重 kg；多件的长宽高按相同箱序逐行列出。收费重及费用优先采用会计确认时保存的重算快照，多箱收费重为各箱计价重量之和。'],
     ['金额口径', '客户应收价，合计以会计确认金额为准。附加费列仅展示本次导出存在的客户收费项目；币种 EUR=欧元，GBP=英镑。'], ['历史数据', '缺少历史分项时列入未分项应收费用；未知燃油率留空。应收调整为确认金额与分项合计之差。'],
   ]), '账单说明');
   return { filename: '客户账单.xlsx', content: XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer };

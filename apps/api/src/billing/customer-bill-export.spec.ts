@@ -78,5 +78,5 @@ test('导出不调用报价或写入账务，无符合条件记录时提示，�
   const service = new BillingService({ orderReconciliation: { findMany: async (args: any) => { query = args; return [record()]; } }, country: { findMany: async () => [{ code: 'ES', chineseName: '西班牙' }] } } as any, {} as any, {} as any);
   const result = await service.exportCustomerBill({ customerId: 'a' }); assert.ok(result.content.length > 0); assert.equal(query.take, 20001); assert.equal(query.where.status, 'CONFIRMED');
   const empty = new BillingService({ orderReconciliation: { findMany: async () => [] } } as any, {} as any, {} as any);
-  await assert.rejects(empty.exportCustomerBill({ customerId: 'a' }), /没有已确认/);
+  await assert.rejects(empty.exportCustomerBill({ customerId: 'a' }), /没有已出账/);
 });

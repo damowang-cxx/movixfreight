@@ -17,7 +17,7 @@ const ASSIST_TOKEN_KEY = 'movix.customer.assist.token';
 const ASSIST_ADMIN_KEY = 'movix.customer.assist.admin';
 
 const shipmentStatusLabels: Record<string, string> = { SUBMITTED: '已下单', GENERATING: '面单生成中', GENERATED: '已生成面单', RECEIVED: '已收货', RETURNED: '已退件', CANCELLED: '已取消', FAILED: '面单生成失败', UNKNOWN: '面单生成结果未知' };
-const feeStatusLabels: Record<string, string> = { PRECHARGED: '已预扣（待最终确认）', FINAL_WEIGHT_PENDING: '最终收费重待确认', RECONCILIATION_PENDING: '待会计确认', RECONCILED: '已完成对账', REFUNDED: '已退款', ADJUSTED: '已调整' };
+const feeStatusLabels: Record<string, string> = { PRECHARGED: '已预扣（待最终确认）', FINAL_WEIGHT_PENDING: '最终收费重待确认', RECONCILIATION_PENDING: '待会计核对', RECONCILED: '已出账', REFUNDED: '已退款', ADJUSTED: '已调整' };
 const walletLedgerLabels: Record<string, string> = {
   OPENING_BALANCE: '期初余额',
   ADMIN_CREDIT: '管理员充值',

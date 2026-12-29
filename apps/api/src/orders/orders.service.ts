@@ -253,7 +253,7 @@ export class OrdersService {
     return results;
   }
   async listForAdmin() {
-    const orders = await this.prisma.order.findMany({ include: { feeLines: { where: { feeType: { startsWith: 'SURCHARGE_' } } }, customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, code: true, name: true, carrierServiceType: true, supplier: { select: { driverCode: true, environment: true, carrier: { select: { name: true } } } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
+    const orders = await this.prisma.order.findMany({ include: { reconciliation: { select: { status: true } }, feeLines: { where: { feeType: { startsWith: 'SURCHARGE_' } } }, customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, code: true, name: true, carrierServiceType: true, supplier: { select: { driverCode: true, environment: true, carrier: { select: { name: true } } } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), true);
     return orders.map((order) => ({ ...order, carrierTrackingNumber: this.displayTrackingNumber(order), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null } }));
   }
@@ -261,6 +261,7 @@ export class OrdersService {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
       include: {
+        reconciliation: { select: { status: true } },
         customer: { select: { id: true, customerNo: true, username: true, wallets: { select: { currency: true, balance: true } } } },
         service: { include: { supplier: { include: { carrier: { select: { code: true, name: true } } } } } },
         boxes: { include: { items: true } }, feeLines: true,
