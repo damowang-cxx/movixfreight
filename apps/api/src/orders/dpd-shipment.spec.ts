@@ -49,6 +49,15 @@ test('DPD creation stores one PDF and logs neither credentials nor label bytes',
   assert.equal(h.getCreateCalls(), 1);
 });
 
+test('paused DPD creation never overwrites UNKNOWN with a late label response', async () => {
+  const h = harness(true); const create = h.connector.create;
+  h.connector.create = async () => { const result = await create(); h.order.shipmentStatus = 'UNKNOWN'; return result; };
+  await assert.rejects(() => h.service.create('order1'), /已暂停或状态已改变/);
+  assert.equal(h.order.shipmentStatus, 'UNKNOWN');
+  assert.equal(h.labels.length, 0);
+  assert.equal(h.audits.length, 1);
+});
+
 test('DPD multi-piece creation sends per-piece dimensions and stores one combined PDF', async () => {
   const h = harness(true, 2);
   assert.equal((await h.service.create('order1')).labelCount, 1);

@@ -6,6 +6,7 @@ import { DpdRelayConfig, type DpdRelayProfile } from '../connectors/dpd-relay.co
 import { DpdRelayConnector, DpdRequestError, DPD_PATHS } from '../connectors/dpd-relay.connector';
 import { buildDpdShipment, dpdLabelPdf, dpdRejection, dpdResponse, dpdSuccess } from '../connectors/dpd-relay.mapper';
 import { CancellationRefundService, withCancellationTransaction } from './cancellation-refund.service';
+import { ShipmentDispatchPausedError } from './shipment-dispatch-pause';
 
 @Injectable()
 export class DpdShipmentService {
@@ -52,7 +53,8 @@ export class DpdShipmentService {
       await this.assertMultiPieceLabel(pdf, order.boxes.length, created.status, 'CREATE');
       const forwardingNo = String(response?.ForwardingNo ?? '').trim();
       await this.prisma.$transaction(async tx => {
-        await tx.order.update({ where: { id }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: awbNo } });
+        const saved = await tx.order.updateMany({ where: { id, shipmentStatus: 'GENERATING' }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: awbNo } });
+        if (saved.count !== 1) throw new ShipmentDispatchPausedError();
         await tx.orderBox.updateMany({ where: { orderId: id }, data: { carrierTrackingNumber: awbNo } });
         await tx.shipmentLabel.create({ data: { orderId: id, ...(order.boxes.length === 1 ? { boxId: order.boxes[0]!.id } : {}), trackingNumber: forwardingNo || awbNo, contentType: 'application/pdf', content: new Uint8Array(pdf) } });
         await tx.connectorCallLog.create({ data: { orderId: id, driverCode: 'DPD_RELAY_UK', operation: 'CREATE_SHIPMENT', status: 'SUCCESS', httpStatus: created.status, requestPayload: this.auditRequest(order, payload, profile), responsePayload: this.auditResponse(created.body, profile) } });

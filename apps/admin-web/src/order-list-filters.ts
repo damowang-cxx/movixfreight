@@ -4,7 +4,7 @@ export const orderBillingLabels: Record<string, string> = {
 
 type Order = { createdAt?: string | Date | null; shipmentStatus?: string; feeStatus?: string; reconciliation?: { status: string } | null;
   orderNo?: string; clientReference?: string | null; carrierTrackingNumber?: string | null; recipientCountryCode?: string;
-  customer?: { id?: string; username?: string }; service?: { id?: string; name?: string; supplier?: { environment?: string } }; supplierRouteSnapshot?: { supplierName?: string } };
+  customer?: { id?: string; username?: string }; service?: { id?: string; name?: string; supplier?: { name?: string; environment?: string } }; supplierRouteSnapshot?: { supplierName?: string } };
 export type OrderListFilters = { keyword?: string; status?: string; serviceId?: string; customerId?: string; environment?: string; billingStatus?: string; startDate?: string; endDate?: string };
 
 const beijingTime = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
@@ -24,7 +24,7 @@ export function orderBillingStatus(order: Order) {
 
 export function matchesOrderFilters(order: Order, filters: OrderListFilters) {
   const keyword = String(filters.keyword ?? '').trim().toLowerCase();
-  if (keyword && ![order.orderNo, order.clientReference, order.carrierTrackingNumber, order.customer?.username, order.supplierRouteSnapshot?.supplierName, order.service?.name, order.recipientCountryCode].some(value => String(value ?? '').toLowerCase().includes(keyword))) return false;
+  if (keyword && ![order.orderNo, order.clientReference, order.carrierTrackingNumber, order.customer?.username, order.supplierRouteSnapshot?.supplierName, order.service?.supplier?.name, order.service?.name, order.recipientCountryCode].some(value => String(value ?? '').toLowerCase().includes(keyword))) return false;
   if (filters.status && order.shipmentStatus !== filters.status || filters.serviceId && order.service?.id !== filters.serviceId || filters.customerId && order.customer?.id !== filters.customerId || filters.environment && order.service?.supplier?.environment !== filters.environment) return false;
   if (filters.billingStatus && orderBillingStatus(order) !== filters.billingStatus) return false;
   if (filters.startDate || filters.endDate) {

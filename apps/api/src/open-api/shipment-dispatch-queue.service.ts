@@ -6,6 +6,7 @@ import { createConnection } from 'net';
 import { PrismaService } from '../database/prisma.service';
 import { ShipmentOperationsService } from '../orders/shipment-operations.service';
 import { NextslsRequestError } from '../connectors/nextsls-dpd.connector';
+import { isDispatchPaused, ShipmentDispatchPausedError } from '../orders/shipment-dispatch-pause';
 
 type DispatchPayload = { orderId: string };
 
@@ -62,7 +63,7 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
       try {
         const result = await this.operations.pollLabels(orderId);
         if (result.pendingLabels) await this.waitForLabels(orderId, waiting.startedAt ?? new Date());
-        else await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status: ShipmentDispatchJobStatus.COMPLETED, stage: 'READY', reasonCode: 'LABEL_READY', publicMessage: '面单已生成，可预览或下载 PDF', errorMessage: null, completedAt: new Date() } });
+        else await this.complete(orderId);
       } catch (error) {
         await this.finishFailure(orderId, error, 'LABEL_POLL');
       }
@@ -72,16 +73,19 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
     if (claim.count !== 1) return;
     try {
       const result = await this.operations.create(orderId, async (stage) => {
-        await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING }, data: { stage, reasonCode: stage, publicMessage: stage === 'VALIDATING' ? '正在校验订单信息' : '正在向供应商生成面单' } });
+        const active = await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING }, data: { stage, reasonCode: stage, publicMessage: stage === 'VALIDATING' ? '正在校验订单信息' : '正在向供应商生成面单' } });
+        if (active.count !== 1) throw new ShipmentDispatchPausedError();
       });
       if (result && 'pendingLabels' in result && result.pendingLabels) { await this.waitForLabels(orderId, new Date()); return; }
-      await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status: ShipmentDispatchJobStatus.COMPLETED, stage: 'READY', reasonCode: 'LABEL_READY', publicMessage: '面单已生成，可预览或下载 PDF', errorMessage: null, completedAt: new Date() } });
+      await this.complete(orderId);
     } catch (error) {
       await this.finishFailure(orderId, error);
     }
   }
 
   private async finishFailure(orderId: string, error: unknown, knownStage?: string) {
+    const job = await this.prisma.shipmentDispatchJob.findUnique({ where: { orderId } });
+    if (isDispatchPaused(job)) return;
     const order = await this.prisma.order.findUnique({ where: { id: orderId }, select: { shipmentStatus: true } });
     const rejected = error instanceof NextslsRequestError && error.businessRejected;
     const localFailure = error instanceof NextslsRequestError && error.phase !== 'API';
@@ -91,7 +95,7 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
       await this.prisma.order.updateMany({ where: { id: orderId, shipmentStatus: order.shipmentStatus }, data: { shipmentStatus: unknown ? ShipmentStatus.UNKNOWN : ShipmentStatus.FAILED } });
     }
     const detail = this.errorDetail(error);
-    const stage = knownStage ?? (await this.prisma.shipmentDispatchJob.findUnique({ where: { orderId }, select: { stage: true } }))?.stage;
+    const stage = knownStage ?? job?.stage;
     const validationFailed = stage === 'VALIDATING';
     const pdfFailure = order?.shipmentStatus === ShipmentStatus.GENERATED;
     const publicMessage = rejected ? `供应商报错：${error.supplierReason}` : pdfFailure
@@ -99,19 +103,24 @@ export class ShipmentDispatchQueueService implements OnModuleInit, OnModuleDestr
       : unknown ? '未知错误：供应商处理结果无法确认，请联系管理员核查，勿重复下单'
         : localFailure ? `面单处理失败：${error.message}`
           : validationFailed ? '订单校验失败，请检查订单信息或查看错误详情' : '下单失败，请查看供应商错误详情';
-    await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status, stage: unknown ? 'UNKNOWN' : 'FAILED', reasonCode: rejected ? 'SUPPLIER_REJECTED' : pdfFailure ? 'LABEL_PROCESSING_FAILED' : unknown ? 'SUPPLIER_RESULT_UNKNOWN' : validationFailed ? 'VALIDATION_REJECTED' : 'SHIPMENT_FAILED', publicMessage, errorMessage: detail, completedAt: new Date() } });
+    await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING }, data: { status, stage: unknown ? 'UNKNOWN' : 'FAILED', reasonCode: rejected ? 'SUPPLIER_REJECTED' : pdfFailure ? 'LABEL_PROCESSING_FAILED' : unknown ? 'SUPPLIER_RESULT_UNKNOWN' : validationFailed ? 'VALIDATION_REJECTED' : 'SHIPMENT_FAILED', publicMessage, errorMessage: detail, completedAt: new Date() } });
     this.logger.warn(`订单 ${orderId} 面单处理结束：${detail}`);
+  }
+
+  private async complete(orderId: string) {
+    await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING }, data: { status: ShipmentDispatchJobStatus.COMPLETED, stage: 'READY', reasonCode: 'LABEL_READY', publicMessage: '面单已生成，可预览或下载 PDF', errorMessage: null, completedAt: new Date() } });
   }
 
   private async waitForLabels(orderId: string, startedAt: Date) {
     if (Date.now() - startedAt.getTime() > 24 * 60 * 60_000) {
       await this.prisma.order.updateMany({ where: { id: orderId, shipmentStatus: ShipmentStatus.GENERATING }, data: { shipmentStatus: ShipmentStatus.UNKNOWN } });
-      await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status: ShipmentDispatchJobStatus.UNKNOWN, stage: 'UNKNOWN', reasonCode: 'LABEL_TIMEOUT', publicMessage: '供应商已接单但 24 小时未生成末端面单，请人工核查', completedAt: new Date() } });
+      await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING }, data: { status: ShipmentDispatchJobStatus.UNKNOWN, stage: 'UNKNOWN', reasonCode: 'LABEL_TIMEOUT', publicMessage: '供应商已接单但 24 小时未生成末端面单，请人工核查', completedAt: new Date() } });
       return;
     }
     const delay = Date.now() - startedAt.getTime() < 60 * 60_000 ? 30_000 : 5 * 60_000;
     const next = new Date(Date.now() + delay);
-    await this.prisma.shipmentDispatchJob.update({ where: { orderId }, data: { status: ShipmentDispatchJobStatus.PENDING, stage: 'LABEL_WAIT', reasonCode: 'LABEL_PENDING', publicMessage: '供应商已接单，正在等待 DPD 转单号和面单', errorMessage: null, claimedAt: next } });
+    const waiting = await this.prisma.shipmentDispatchJob.updateMany({ where: { orderId, status: ShipmentDispatchJobStatus.PROCESSING, order: { shipmentStatus: ShipmentStatus.GENERATING } }, data: { status: ShipmentDispatchJobStatus.PENDING, stage: 'LABEL_WAIT', reasonCode: 'LABEL_PENDING', publicMessage: '供应商已接单，正在等待 DPD 转单号和面单', errorMessage: null, claimedAt: next } });
+    if (waiting.count !== 1) return;
     await this.queue?.add('poll-labels', { orderId }, { jobId: `${orderId}-label-${next.getTime()}`, delay, attempts: 1, removeOnComplete: true, removeOnFail: true });
   }
 

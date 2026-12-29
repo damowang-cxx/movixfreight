@@ -13,5 +13,6 @@ apps/api/prisma/dev.db
 /tmp/open-api-test/
 /tmp/dpd-relay-tests/
 /tmp/nextsls-dpd-local/
+/tmp/order-live-check/
 config/dpd-test-order.local.json
 /infra/scripts/__pycache__/

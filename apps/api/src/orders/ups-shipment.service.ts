@@ -6,6 +6,7 @@ import { UpsOfficialConnector, UpsRequestError, UPS_SHIP_PATH, upsCancelPath } f
 import { buildUpsShipment } from '../connectors/ups-official.mapper';
 import { UpsLabelService } from './ups-label.service';
 import { CancellationRefundService, withCancellationTransaction } from './cancellation-refund.service';
+import { ShipmentDispatchPausedError } from './shipment-dispatch-pause';
 
 export function upsVoidConfirmed(body: any, trackingNumbers: string[]) {
   const r = body?.VoidShipmentResponse;
@@ -57,7 +58,8 @@ export class UpsShipmentService {
       const parsed = parseUpsShipment(result.body, order.boxes.length);
       // Persist carrier success and original files before attempting any local image operation.
       await this.prisma.$transaction(async tx => {
-        await tx.order.update({ where: { id }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: parsed.shipmentId } });
+        const saved = await tx.order.updateMany({ where: { id, shipmentStatus: 'GENERATING' }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: parsed.shipmentId } });
+        if (saved.count !== 1) throw new ShipmentDispatchPausedError();
         await tx.shipmentDispatchJob.updateMany({ where: { orderId: id }, data: { stage: 'PDF_PROCESSING', reasonCode: 'LABEL_PROCESSING_FAILED', publicMessage: '运单已生成，正在本地处理 PDF；如处理中断可再次预览/下载恢复' } });
         for (const [index, piece] of parsed.packages.entries()) {
           const box = order.boxes[index]!; const source = Buffer.from(piece.ShippingLabel.GraphicImage, 'base64');

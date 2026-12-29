@@ -56,6 +56,15 @@ test('PDF failure retains generated shipment and originals; repair is local only
   h.labels.toPdf = convert; for (const label of h.saved) await h.labels.ensure(label);
   assert.equal(h.calls().createCalls, 1); assert.equal(h.job.status, 'COMPLETED');
 });
+test('paused UPS creation keeps late supplier results in audit without overwriting UNKNOWN or saving labels', async () => {
+  const h = harness(); const create = h.connector.create;
+  h.connector.create = async () => { const result = await create(); h.order.shipmentStatus = 'UNKNOWN'; return result; };
+  await assert.rejects(() => h.service.create('order1'), /已暂停或状态已改变/);
+  assert.equal(h.order.shipmentStatus, 'UNKNOWN');
+  assert.equal(h.saved.length, 0);
+  assert.equal(h.calls().createCalls, 1);
+  assert.equal(h.audit.length, 1);
+});
 test('unknown create never retries; credential failure never sends Shipping', async () => {
   const h = harness(); h.connector.create = async () => { throw new UpsRequestError('CREATE', true, null, 'tx', 'UNKNOWN', 'timeout'); };
   await assert.rejects(h.service.create('order1')); assert.equal(h.order.shipmentStatus, 'UNKNOWN'); await assert.rejects(h.service.create('order1'), /不能重复/);

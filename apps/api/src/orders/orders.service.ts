@@ -15,6 +15,8 @@ import { TrackingService } from '../tracking/tracking.service';
 import { normalizeClientReference } from './client-reference';
 import { NEXTSLS_DPD_DRIVER } from '../connectors/nextsls-dpd-routing';
 import { connectorLogCutoff } from '../connectors/connector-audit.service';
+import { canPauseDispatch, DISPATCH_PAUSE_MESSAGE, DISPATCH_PAUSE_REASON, isDispatchPaused } from './shipment-dispatch-pause';
+import { adminLiveOrderSelect, orderLiveSnapshot } from './orders-live';
 
 export type ItemInput = { chineseName?: string; englishName?: string; material?: string; originCountryCode?: string; harmonizedCode?: string; quantity?: number; unitDeclaredValue?: string; declaredValueCurrency?: 'EUR' | 'GBP'; sku?: string; itemWeightKg?: string; itemLengthCm?: string; itemWidthCm?: string; itemHeightCm?: string };
 export type BoxInput = { boxNo?: string; reference?: string; estimatedChargeableKg?: string; weightKg: string; lengthCm: string; widthCm: string; heightCm: string; items: ItemInput[] };
@@ -112,7 +114,7 @@ export class OrdersService {
   }
 
   async listForCustomer(customerId: string) {
-    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, clientReference: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: { createdAt: 'desc' } });
+    const orders = await this.prisma.order.findMany({ where: { customerId }, select: { id: true, orderNo: true, clientReference: true, carrierTrackingNumber: true, currency: true, recipientCountryCode: true, prechargedAmount: true, finalReceivableAmount: true, estimatedChargeableKg: true, shipmentStatus: true, feeStatus: true, createdAt: true, service: { select: { code: true, name: true, supplier: { select: { driverCode: true } } } }, labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } }, dispatchJob: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), false);
     return orders.map((order) => ({
       id: order.id, orderNo: order.orderNo, clientReference: order.clientReference, carrierTrackingNumber: this.displayTrackingNumber(order),
@@ -259,6 +261,17 @@ export class OrdersService {
     const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), true);
     return orders.map((order) => ({ ...order, carrierTrackingNumber: this.displayTrackingNumber(order), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null } }));
   }
+  async liveForAdmin(revision = '') {
+    const orders = await this.prisma.order.findMany({ select: adminLiveOrderSelect, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    const summaries = await this.tracking?.listSummaries(orders.map(order => order.id), true);
+    return orderLiveSnapshot(orders.map(order => ({ ...order, dispatchJob: undefined,
+      carrierTrackingNumber: this.displayTrackingNumber(order), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities,
+      dispatch: this.dispatchSummary(order, true), tracking: summaries?.get(order.id) ?? { status: 'PENDING', syncStatus: 'PENDING', lastSyncedAt: null },
+    })), revision);
+  }
+  async liveForCustomer(customerId: string, revision = '') {
+    return orderLiveSnapshot(await this.listForCustomer(customerId), revision);
+  }
   async getForAdmin(orderId: string) {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
@@ -273,6 +286,32 @@ export class OrdersService {
     });
     if (!order) throw new NotFoundException('订单不存在');
     return { ...order, carrierTrackingNumber: this.displayTrackingNumber(order), boxes: order.boxes.map(box => ({ ...box, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? (order.boxes.length === 1 ? box.carrierTrackingNumber : null) : box.carrierTrackingNumber })), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
+  }
+  async pauseDispatchForAdmin(orderId: string, operatorId: string) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(async tx => {
+          const order = await tx.order.findUnique({ where: { id: orderId }, select: { id: true, orderNo: true, shipmentStatus: true, labels: { select: { id: true } }, dispatchJob: true } });
+          if (!order) throw new NotFoundException('订单不存在');
+          if (isDispatchPaused(order.dispatchJob) && order.shipmentStatus === ShipmentStatus.UNKNOWN) return { orderId, paused: true, alreadyPaused: true };
+          if (!canPauseDispatch(order)) throw new ConflictException('仅可暂停尚未生成面单的待处理或处理中任务，请刷新订单状态');
+          const job = order.dispatchJob!;
+          const now = new Date();
+          const claim = await tx.order.updateMany({ where: { id: orderId, shipmentStatus: order.shipmentStatus, labels: { none: {} }, dispatchJob: { is: { status: { in: [ShipmentDispatchJobStatus.PENDING, ShipmentDispatchJobStatus.PROCESSING] } } } }, data: { shipmentStatus: ShipmentStatus.UNKNOWN } });
+          if (claim.count !== 1) throw new ConflictException('订单状态已改变，请刷新后重试');
+          const paused = await tx.shipmentDispatchJob.updateMany({ where: { orderId, status: { in: [ShipmentDispatchJobStatus.PENDING, ShipmentDispatchJobStatus.PROCESSING] } }, data: {
+            status: ShipmentDispatchJobStatus.UNKNOWN, stage: 'PAUSED', reasonCode: DISPATCH_PAUSE_REASON,
+            publicMessage: DISPATCH_PAUSE_MESSAGE, completedAt: now, claimedAt: null,
+            errorMessage: [job.errorMessage, `[人工暂停] 操作人=${operatorId}；时间=${now.toISOString()}；原订单状态=${order.shipmentStatus}；原任务状态=${job.status}；原阶段=${job.stage ?? ''}`].filter(Boolean).join('\n'),
+          } });
+          if (paused.count !== 1) throw new ConflictException('面单任务状态已改变，请刷新后重试');
+          return { orderId, paused: true, alreadyPaused: false };
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      } catch (error) {
+        if (attempt < 2 && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') continue;
+        throw error;
+      }
+    }
   }
   async connectorLogsForAdmin(orderId: string, page = 1, pageSize = 20) {
     if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new BadRequestException('日志分页参数无效');
@@ -343,7 +382,8 @@ export class OrdersService {
     const job = order.dispatchJob;
     const terminalOrderStatus = order.shipmentStatus;
     const now = Date.now();
-    const base = { retryAllowed: false };
+    const base = { retryAllowed: false, ...(admin ? { pauseAllowed: canPauseDispatch(order) } : {}) };
+    if (terminalOrderStatus === ShipmentStatus.UNKNOWN && isDispatchPaused(job)) return { ...base, status: 'PAUSED', stage: 'PAUSED', reasonCode: DISPATCH_PAUSE_REASON, message: DISPATCH_PAUSE_MESSAGE, lastActivityAt: job?.updatedAt ?? null, ...(admin && job?.errorMessage ? { technicalDetail: job.errorMessage } : {}) };
     if (terminalOrderStatus === ShipmentStatus.UNKNOWN) return { ...base, status: 'UNKNOWN', stage: 'UNKNOWN', reasonCode: 'SUPPLIER_RESULT_UNKNOWN', message: admin && job?.status === ShipmentDispatchJobStatus.UNKNOWN && job.publicMessage ? job.publicMessage : '订单处理结果待确认，请勿重复下单并联系管理员核查', lastActivityAt: job?.updatedAt ?? null };
     if (terminalOrderStatus === ShipmentStatus.FAILED) return { ...base, status: 'FAILED', stage: 'FAILED', reasonCode: job?.reasonCode ?? 'SHIPMENT_FAILED', message: (admin || job?.reasonCode === 'SUPPLIER_REJECTED') && job?.publicMessage ? job.publicMessage : '下单失败，请联系管理员核查', lastActivityAt: job?.updatedAt ?? null, ...(admin && job?.errorMessage ? { technicalDetail: job.errorMessage } : {}) };
     if (terminalOrderStatus === ShipmentStatus.CANCELLED) return { ...base, status: 'CANCELLED', stage: 'CANCELLED', message: '订单已取消', reasonCode: 'ORDER_CANCELLED', lastActivityAt: job?.updatedAt ?? null };

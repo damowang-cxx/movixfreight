@@ -28,6 +28,27 @@ test('new supplier waits for final labels, then binds out-of-order parcel replie
   assert.deepEqual(boxTracking.slice(2), [['box1', 'DPD-1'], ['box2', 'DPD-2']]);
 });
 
+test('pausing during a Nextsls label download preserves UNKNOWN and logs the late response without saving labels', async () => {
+  const order: any = { id: 'order1', orderNo: 'ORD-1', shipmentStatus: 'GENERATING', supplierRouteSnapshot: { supplierAccepted: true, supplierShipmentId: 'S-1', packageOrder: ['BOX-1'] }, boxes: [{ id: 'box1', boxNo: 'BOX-1' }] };
+  const logs: any[] = []; let labels = 0;
+  const db: any = {
+    order: { updateMany: async ({ where, data }: any) => { if (order.shipmentStatus !== where.shipmentStatus) return { count: 0 }; Object.assign(order, data); return { count: 1 }; } },
+    shipmentLabel: { upsert: async () => { labels++; } },
+    connectorCallLog: { create: async ({ data }: any) => { logs.push(data); } },
+    $transaction: async (fn: any) => fn(db),
+  };
+  const connector: any = {
+    post: async () => ({ status: 200, body: { status: 1, data: { shipment: { shipment_id: 'S-1', relabel: 0, parcels: [{ ext_number: 'BOX-1', tracking_number: 'DPD-1', label_url: 'https://mw.nextsls.com/label.pdf' }] } } } }),
+    label: async () => { order.shipmentStatus = 'UNKNOWN'; return Buffer.from('%PDF-test'); },
+  };
+  const service = new NextslsDpdShipmentService(db, {} as any, connector, {} as any);
+  (service as any).load = async () => ({ order, profile: {} });
+  await assert.rejects(() => service.pollLabels('order1'), /订单面单状态已改变/);
+  assert.equal(order.shipmentStatus, 'UNKNOWN');
+  assert.equal(labels, 0);
+  assert.equal(logs[0].responsePayload.data.shipment.parcels[0].tracking_number, 'DPD-1');
+});
+
 test('uncertain creation queries the original short reference once and reuses its receipt without rebooking', async () => {
   const order: any = { id: 'order1', orderNo: 'ORD-123456789ABC', shipmentStatus: 'SUBMITTED', recipientCountryCode: 'GB', supplierRouteSnapshot: { supplierReference: 'ORD-123456789ABC', carrierServiceType: '001', packageOrder: ['BOX-1'] }, service: { enabled: true, supplier: { enabled: true } }, boxes: [{ boxNo: 'BOX-1', weightKg: 1, lengthCm: 10, widthCm: 10, heightCm: 10, items: [{ chineseName: '书', englishName: 'book' }] }] };
   const calls: string[] = [];

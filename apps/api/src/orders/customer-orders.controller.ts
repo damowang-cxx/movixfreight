@@ -35,6 +35,7 @@ export class CustomerOrdersController {
   @Get() list(@CurrentUser() customer: AuthPrincipal) { return this.orders.listForCustomer(customer.sub); }
   @Get('dispatch-status') dispatchStatus(@CurrentUser() customer: AuthPrincipal, @Query('ids') ids = '') { return this.orders.dispatchStatusesForCustomer(customer.sub, ids.split(',')); }
   @Get('tracking-status') trackingStatus(@CurrentUser() customer: AuthPrincipal, @Query('ids') ids = '') { return this.tracking.statuses(ids, customer.sub); }
+  @Get('live') live(@CurrentUser() customer: AuthPrincipal, @Query('revision') revision = '') { return this.orders.liveForCustomer(customer.sub, revision); }
   @Get(':orderId') get(@CurrentUser() customer: AuthPrincipal, @Param('orderId') orderId: string) { return this.orders.getForCustomer(customer.sub, orderId); }
   @Get(':orderId/labels/:labelId/download')
   async downloadLabel(@CurrentUser() customer: AuthPrincipal, @Param('orderId') orderId: string, @Param('labelId') labelId: string, @Res() response: Response) {

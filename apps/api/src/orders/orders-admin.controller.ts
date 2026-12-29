@@ -35,6 +35,8 @@ export class OrdersAdminController {
   dispatchStatus(@Query('ids') ids = '') { return this.orders.dispatchStatusesForAdmin(ids.split(',')); }
   @Get('tracking-status')
   trackingStatus(@Query('ids') ids = '') { return this.tracking.statuses(ids); }
+  @Get('live')
+  live(@Query('revision') revision = '') { return this.orders.liveForAdmin(revision); }
   @Post()
   create(@Body() input: CreateAdminOrderDto) { const { customerId, ...order } = input; return this.orders.createForAdmin(customerId, order); }
   @Post('quote')
@@ -53,6 +55,8 @@ export class OrdersAdminController {
   createFedex(@Param('orderId') orderId: string) { return this.fedex.create(orderId); }
   @Post(':orderId/cancel')
   cancel(@Param('orderId') orderId: string, @CurrentUser() operator: AuthPrincipal) { return this.operations.cancel(orderId, operator.sub); }
+  @Post(':orderId/dispatch/pause')
+  pauseDispatch(@Param('orderId') orderId: string, @CurrentUser() operator: AuthPrincipal) { return this.orders.pauseDispatchForAdmin(orderId, operator.sub); }
   @Post(':orderId/dpd/print')
   printDpd(@Param('orderId') orderId: string) { return this.dpd.reprint(orderId); }
   @Post(':orderId/fedex/cancel')

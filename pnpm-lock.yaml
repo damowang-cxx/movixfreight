@@ -17,6 +17,9 @@ importers:
       '@ant-design/icons':
         specifier: ^6.0.0
         version: 6.3.2(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@movix/order-live':
+        specifier: workspace:*
+        version: link:../../packages/order-live
       antd:
         specifier: ^5.27.3
         version: 5.29.3(luxon@3.7.2)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -130,6 +133,9 @@ importers:
       '@ant-design/icons':
         specifier: ^6.0.0
         version: 6.3.2(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@movix/order-live':
+        specifier: workspace:*
+        version: link:../../packages/order-live
       antd:
         specifier: ^5.27.3
         version: 5.29.3(luxon@3.7.2)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -168,6 +174,19 @@ importers:
         specifier: workspace:*
         version: link:../shared-types
     devDependencies:
+      typescript:
+        specifier: ^5.9.2
+        version: 5.9.3
+
+  packages/order-live:
+    dependencies:
+      react:
+        specifier: ^19.1.1
+        version: 19.2.8
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.12
+        version: 19.2.18
       typescript:
         specifier: ^5.9.2
         version: 5.9.3

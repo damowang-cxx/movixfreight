@@ -15,7 +15,7 @@ function fixture(boxCount: number) {
   const prisma: any = {
     order: {
       findUnique: async () => order,
-      updateMany: async ({ data }: any) => { calls.push('claim'); Object.assign(order, data); return { count: 1 }; },
+      updateMany: async ({ where, data }: any) => { if (where.shipmentStatus && order.shipmentStatus !== where.shipmentStatus) return { count: 0 }; calls.push('claim'); Object.assign(order, data); return { count: 1 }; },
       update: async ({ data }: any) => { calls.push('saved'); Object.assign(order, data); },
     },
     connectorCallLog: { create: async ({ data }: any) => { calls.push(`log:${data.operation}`); } },
@@ -53,6 +53,14 @@ test('FedEx 单箱订单仍先预校验再创建面单', async () => {
   await service.create('order-1', async (stage) => { stages.push(stage); });
   assert.deepEqual(stages, ['VALIDATING', 'CREATING']);
   assert.ok(calls.indexOf('validate') < calls.indexOf('create'));
+});
+test('FedEx 处理中暂停后，迟到响应及失败回写均不能覆盖 UNKNOWN', async () => {
+  const { service, calls, order, connector } = fixture(2);
+  const create = connector.createShipment;
+  connector.createShipment = async () => { const result = await create(); order.shipmentStatus = ShipmentStatus.UNKNOWN; return result; };
+  await assert.rejects(() => service.create('order-1'), /已暂停或状态已改变/);
+  assert.equal(order.shipmentStatus, ShipmentStatus.UNKNOWN);
+  assert.equal(calls.includes('labels'), false);
 });
 
 test('FedEx 手动预校验多箱订单时给出明确限制提示', async () => {

@@ -5,6 +5,7 @@ import { FedexRelayConnector } from '../connectors/fedex-relay.connector';
 import { FedexRelayMapper } from '../connectors/fedex-relay.mapper';
 import { PrismaService } from '../database/prisma.service';
 import { CancellationRefundService, withCancellationTransaction } from './cancellation-refund.service';
+import { ShipmentDispatchPausedError } from './shipment-dispatch-pause';
 
 @Injectable()
 export class FedexValidationService {
@@ -50,8 +51,8 @@ export class FedexValidationService {
     const claim = await this.prisma.order.updateMany({ where: { id: orderId, shipmentStatus: ShipmentStatus.SUBMITTED }, data: { shipmentStatus: ShipmentStatus.GENERATING } });
     if (claim.count !== 1) throw new ConflictException('订单正在生成或已处理，不能重复创建面单');
     try {
-      await onStage?.('CREATING');
       const token = await this.connector.getAccessToken(order.service.supplier.code);
+      await onStage?.('CREATING');
       const result = await this.connector.createShipment(token.accessToken, payload, order.service.supplier.code);
       const parsed = this.connector.extractLabels(result);
       if (!parsed.masterTrackingNumber && !parsed.labels.length) throw new BadGatewayException('供应商响应未包含运单号或面单');
@@ -59,14 +60,15 @@ export class FedexValidationService {
       const sanitized = structuredClone(result);
       for (const shipment of sanitized?.output?.transactionShipments ?? []) for (const piece of shipment.pieceResponses ?? []) for (const document of piece.packageDocuments ?? []) delete document.encodedLabel;
       await this.prisma.$transaction(async (tx) => {
-        await tx.order.update({ where: { id: orderId }, data: { shipmentStatus: ShipmentStatus.GENERATED, carrierTrackingNumber: tracking } });
+        const saved = await tx.order.updateMany({ where: { id: orderId, shipmentStatus: ShipmentStatus.GENERATING }, data: { shipmentStatus: ShipmentStatus.GENERATED, carrierTrackingNumber: tracking } });
+        if (saved.count !== 1) throw new ShipmentDispatchPausedError();
         if (parsed.labels.length) await tx.shipmentLabel.createMany({ data: parsed.labels.map((label) => ({ orderId, trackingNumber: label.trackingNumber, contentType: label.contentType, content: Buffer.from(label.encodedLabel, 'base64') })) });
         await tx.connectorCallLog.create({ data: { orderId, driverCode: 'FEDEX_RELAY', operation: ConnectorOperation.CREATE_SHIPMENT, status: ConnectorCallStatus.SUCCESS, httpStatus: 200, requestPayload: payload as Prisma.InputJsonValue, responsePayload: sanitized as Prisma.InputJsonValue } });
       });
       return { orderId, trackingNumber: tracking, labelCount: parsed.labels.length };
     } catch (error) {
       const status = this.isUnknown(error) ? ShipmentStatus.UNKNOWN : ShipmentStatus.FAILED;
-      await this.prisma.order.update({ where: { id: orderId }, data: { shipmentStatus: status } });
+      await this.prisma.order.updateMany({ where: { id: orderId, shipmentStatus: ShipmentStatus.GENERATING }, data: { shipmentStatus: status } });
       await this.log(orderId, ConnectorOperation.CREATE_SHIPMENT, ConnectorCallStatus.FAILED, payload, undefined, this.message(error));
       throw error;
     }

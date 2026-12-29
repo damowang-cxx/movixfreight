@@ -9,6 +9,7 @@ COPY apps/admin-web/package.json apps/admin-web/package.json
 COPY apps/customer-web/package.json apps/customer-web/package.json
 COPY apps/api/package.json apps/api/package.json
 COPY packages/shared-types/package.json packages/shared-types/package.json
+COPY packages/order-live/package.json packages/order-live/package.json
 COPY packages/pricing-engine/package.json packages/pricing-engine/package.json
 COPY packages/connector-sdk/package.json packages/connector-sdk/package.json
 RUN pnpm install --frozen-lockfile
