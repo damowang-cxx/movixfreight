@@ -1,238 +1,326 @@
-# Open API v1
+# Movix Freight Open API v1
 
-客户 ERP 使用独立前缀 `https://{host}/api/open/v1`，不得调用管理端或客户门户接口。
+面向 ERP、TMS 与 WMS 的客户接入规范。
 
-## 本地接口验收脚本
+基础地址：`https://{host}/api/open/v1`。在线文档：同站点 `/api/open/v1/docs`。请使用业务支持提供的接入域名。
 
-### Windows Python 脚本（调用线上系统）
+## 接入准备
 
-`infra/scripts/test_open_api.py` 在本地 Windows PowerShell/CMD 运行，默认访问 `https://movixfreight.com`。需要 Python 3.10+，仅用标准库，无需安装 requests、Node.js 或启动本地后端/Docker，也不需要更新服务器。订单、预扣和面单生成在服务器执行，下载的 PDF 存在本机。
+请向业务支持获取贵司专属 API Key、服务代码、服务币种，以及收寄件资料、件数、重量尺寸和申报要求。各系统按本规范配置 HTTPS 请求、JSON 字段映射和面单状态查询。
 
-以下命令在项目根目录运行。若没有 `py` 命令，将其替换为 `python`。
 
-先查询同一客户名下已存在的系统订单（不是 FedEx/UPS 转单号），确认 API Key 与下载可用：
-
-```powershell
-py -3 infra/scripts/test_open_api.py --shipment ORD-实际订单号 --wait --download
-```
-
-准备创建请求（此命令只复制模板，不访问接口；已有文件不会被覆盖）：
-
-```powershell
-py -3 infra/scripts/test_open_api.py --init
-notepad tmp/open-api-test/request.json
-```
-
-编辑模板：`service` 填客户可见的线上服务代码，填真实收件人、电话、国家、地址、箱重尺寸与申报数据；替换全部 `__REPLACE_...__` 占位符和 null 数值。不使用的可选字段可删除。请勿向客户提供后台供应商连接编号。FedEx 泛欧的 HS 编码等要求仍由线上规则强制校验，商品净重可省略，原产国按系统申报设置决定；UPS 英文描述等限制见下文。
-
-提交一票真实订单并等待逐箱 PDF：
-
-```powershell
-py -3 infra/scripts/test_open_api.py --create --file tmp/open-api-test/request.json --idempotency-key ups-python-validation-001 --wait --download
-```
-
-先输入 `CREATE` 确认真实预扣和打单，再在隐藏提示中粘贴**线上客户 API Key**（不要加 Bearer，也不是 UPS/FedEx 凭据）。也支持 `MOVIX_API_KEY` 环境变量，但不接受命令行密钥。FedEx 和 UPS 分别使用对客户公开的实际服务代码，并为不同订单选不同幂等键。不要把此前在聊天等渠道公开的密钥硬编码到脚本，建议先轮换。
-
-每次运行保存到项目 `tmp/open-api-test/python-时间戳-随机编号/`。创建前保留原请求与幂等键，成功后保存订单号和最新状态，失败时保存安全错误信息；不保存密钥。结果文件含客户个人信息，虽然已忽略 Git，仍须自行保护。创建 POST 只发送一次，查询每 5 秒一次，最多约 10 分钟；失败、未知或异常状态停止，不自动重试下单、取消或退款。下载检查 `%PDF-` 文件头，并按 `label_id` 下载所有箱子的面单。
-
-断网或超时可能发生在服务器已受理之后：先在后台核查，保留原请求和原幂等键，不要换新键下单。已获得 `ORD-…` 时使用上面的查询命令继续查看，不能再次创建。Windows 脚本本地运行**不代表供应商 Sandbox**，所选线上供应商是生产环境就会产生真实运单。
-
-离线模拟测试（不访问服务器）：
-
-```powershell
-py -3 infra/scripts/test_open_api_test.py
-```
-
-### Node.js 脚本（保留）
-
-仓库提供 `infra/scripts/test-open-api.mjs`（Node.js 20+，无需额外依赖，Windows/Linux 均可运行）。默认连接 `https://movixfreight.com`，可用 `--base https://实际域名` 修改。每次运行隐藏输入客户 API Key，也可读取 `MOVIX_API_KEY` 环境变量；不要将密钥写进脚本、JSON 或命令行历史。
-
-先用同一客户名下的现有系统订单号验证鉴权与下载，不产生新订单：
-
-```sh
-node infra/scripts/test-open-api.mjs --shipment ORD-实际系统订单号 --wait --download
-```
-
-创建真实验证单前，在项目根目录创建 `tmp/open-api-test` 文件夹，将 `infra/scripts/open-api-request.example.json` 复制为 `tmp/open-api-test/request.json`。替换所有占位内容和 null 数值，填写真实客户收件地址、箱重尺寸与货品资料；可选字段不使用时删除，不要提交模板虚构数据。`service` 是客户可见的服务代码。API Key 决定扣款客户，不能通过 JSON 指定其他客户。
-
-```sh
-node infra/scripts/test-open-api.mjs --create --file tmp/open-api-test/request.json --idempotency-key ups-validation-001 --wait --download
-```
-
-创建前必须在终端输入 `CREATE` 确认真实预扣与打单，然后隐藏输入密钥。该请求不是试算，也不会自动取消或退款。FedEx 与 UPS 分别使用对应服务代码；每个有意创建的新订单使用不同幂等键。网络中断时禁止换新键重发：先核查后台，必要时用相同客户、原请求体、原幂等键恢复。
-
-脚本每次只发送一次创建请求，最多每 5 秒查询一次、约 10 分钟停止；失败、未知、超时待核查或取消均停止。查询网络失败也停止，可以再次查询相同订单号。`--download` 在 READY 时逐张下载并验证 PDF 文件头；未就绪不保存伪 PDF。UPS 本地 PDF 处理失败时脚本保留诊断并退出，不重新创建。
-
-结果保存到 `tmp/open-api-test/时间戳-随机编号/`：创建前保存 `request.json`、`request-meta.json`（含幂等键，不含密钥），创建成功保存 `accepted.json`，查询保存最新 `status.json`，面单为 `label-001.pdf` 等。此目录已被 Git 忽略，但仍包含个人信息，应妥善保管和清理。不要覆盖首次成功请求的资料后再使用原幂等键。
-
-本地模拟测试（不调用任何生产接口）：
-
-```sh
-node --test infra/scripts/test-open-api.test.mjs
-```
-
-## 在线页面
-
-部署后，技术人员可无需登录访问 `https://{host}/api/open/v1/docs`。该页面提供完整请求字段表、可复制的请求/响应示例、异步轮询步骤、轨迹、错误格式和当前供应商能力边界。内部 `/api/docs` Swagger 包含非公开管理端接口，**不作为对外接入合同，也不应公开给第三方**。
-
-## 鉴权与幂等
-
-```http
-X-API-Key: mvx_... 
-Idempotency-Key: 客户侧唯一请求键
-```
-
-API Key 由管理员在客户详情创建或轮换；明文只显示一次。应仅保存于接入方服务端，不能放在浏览器、URL 或日志。创建运单必须提供 1–256 字符的 `Idempotency-Key`；每笔有意创建的新订单使用新键。同一客户以相同键、相同请求体重试不会重复预扣；相同键对应不同请求体返回 `409`。重试成功响应仍为受理格式，当前进度需查询标签接口。
-
-所有 JSON 响应含 `status`（1 成功、0 失败）与 Unix 毫秒 `time`。失败响应的 `info.code` 和 `info.message` 可供程序处理和人工排查。
-
-## 已开放接口
-
-### 创建运单
-
-`POST /shipments`
-
-请求体根字段为 `shipment`。固定必填业务字段：`service`、`parcel_count`、`to_address`、`parcels`。`declaration_currency` 等申报字段是否必填由管理员“申报信息设置”和所选线路共同决定；FedEx 泛欧线路仍强制要求申报币种。`service` 是客户可见的服务代码；系统内部反查生产供应商连接，并按目的国家匹配该服务的国家路由和底层 serviceType。调用方不能传入 `supplier`或底层承运商 serviceType。目的国家可使用已启用国家表中的中文名、ISO 两位代码或既有英文名称，系统会转换为 ISO 两位代码。
-
-`to_address` 必须提供姓名、城市、国家、邮编、至少一个地址字段（`address_1`、`address_2`、`address_3`），并至少提供电话或手机。三段地址会按单个空格合并后重新分配为最多三段地址；FedEx 每段最多 20 个 Unicode 字符，UPS 每段最多 35 个字符，系统绝不拆分完整单词。单个单词超过所选驱动的行字符上限或总地址无法容纳时会明确拒绝请求。
-
-`parcels` 中的 `number` 为可选；留空后，系统在创建订单时生成 `ORD-…-001` 形式的箱号。`client_weight`、`client_length`、`client_width`、`client_height` 必填，且 `parcel_count` 必须等于数组长度。
-
-创建请求使用 `Content-Type: application/json`。公开接口仅允许启用的**生产**服务：会真实预扣并可能创建承运商运单；目前不向客户 ERP 提供公开 Sandbox 建单端点。创建请求没有单独的“预估收费重”字段，系统根据箱体重量/尺寸及服务规则计算预扣；独立公开试算端点尚未开放。
-
-### 建单字段速查
-
-| 结构 | 字段 | 必填/约束 |
+| 方法 | 路径（相对于基础地址） | 用途 |
 | --- | --- | --- |
-| `shipment` | `service`, `parcel_count`, `to_address`, `parcels` | 固定必填；服务代码由管理员提供，箱数须等于 `parcels.length`。申报币种按系统设置和线路校验，填写时只支持 EUR 或 GBP；运费扣款币种由服务决定。 |
-| `shipment` | `client_reference` | 必填，去除首尾空格后为 1–100 个字符，可重复；不替代系统订单号或幂等键。 |
-| `shipment` | `taxwith`, `tax_number`, `deliverywith`, `exportwith`, `importwith`, `attrs` | 结构分别支持 0–4、字符串、空/ddu/ddp、0–7、0–2、枚举数组；当前 FedEx/UPS 线路仅接受默认值及空税号、空 attrs。 |
-| `to_address` | `name`, `city`, `country`, `postcode`, `address_1/2/3` | 名称、城市、国家、邮编必填，至少一个地址段非空。国家为启用国家表中的中文名、ISO 两字代码或已支持英文名。 |
-| `to_address` | `tel`, `mobile` | 至少一个；同时有值时优先使用 `mobile`。 |
-| `to_address` | `company`, `state`, `state_code`, `email`, `ext` | 可选；省州代码优先于名称。`ext` 保存在订单中，不向承运商透传。 |
-| `from_address` | Address 对象 | 可选，仅作为订单资料保存；不能覆盖供应商预设的发件人。 |
-| `parcels[]` | `client_weight`, `client_length`, `client_width`, `client_height`, `declarations` | 必填；重量 kg、尺寸 cm，数值均大于 0；每箱至少一条申报明细。 |
-| `parcels[]` | `number`, `reference` | 可选；空箱号由系统生成，非空箱号不可重复；`reference` 是箱子参考号。 |
-| `declarations[]` | `name_cn`, `name_en`, `weight`, `length`, `width`, `height`, `sku`, `material`, `origin_country`, `hs_code`, `quantity`, `unit_price` | 字段可省略性受全局申报设置与线路要求共同决定；FedEx 泛欧强制英文名、HS、数量和单价，商品净重可省略，原产国按系统申报设置决定；UPS 强制可打印英文描述。`quantity` 为正整数，填写的净重和单价须大于 0。 |
+| POST | `/shipments` | 创建运单 |
+| GET | `/shipments/:shipmentId/label` | 查询受理结果、转单号和面单 |
+| GET | `/shipments/:shipmentId/label/download` | 下载指定 PDF 面单 |
+| GET | `/shipments/:shipmentId/tracking` | 查询物流轨迹 |
 
-完整 JSON 示例及线路字段差异请以在线页面的“创建运单”“完整字段表”“线路规则”章节为准。未知 JSON 字段会被拒绝。
+路径中的 `:shipmentId` 替换为创建响应中的 `data.shipment.shipment_id`。所有请求均使用同一客户身份的 API Key；创建请求使用 UTF-8 编码的 JSON，下载面单返回二进制文件。
 
-### FedEx 国家路由
+创建运单会按服务约定预扣运费。请使用真实收件资料、箱重和尺寸；示例仅说明格式，提交前须替换服务代码、参考号和收件资料。HTTP 202 表示已受理，面单生成结果以查询接口为准。
 
-| 命中线路 | 目的国 | 实际 FedEx 服务 | 额外申报规则 |
-| --- | --- | --- | --- |
-| 荷兰本土 | `NL` | `FEDEX_PRIORITY` | 不建立跨境 `customsClearanceDetail`；申报字段仅受系统全局必填设置约束。 |
-| 泛欧经济型 | 管理员为供应商配置的欧洲国家（不含 `NL`） | `FEDEX_REGIONAL_ECONOMY` | 每条申报明细必须有 `name_en`、`hs_code`、`quantity`、`unit_price`、`declaration_currency`。`weight`（商品净重 kg）可省略，`origin_country` 按系统设置校验；填写商品净重时合计不得超过箱子实重，单箱最多 68 kg。 |
+## 认证与幂等
 
-泛欧经济型请求固定按非文件商业货物发送，税费付款方固定为发件人（`SENDER`）。`taxwith`、`deliverywith`、`exportwith`、`importwith` 和 `attrs` 当前没有确认的 FedEx Relay 映射，不能在 FedEx 国家路由中使用；传入非默认值会被明确拒绝。
+每次请求携带 `X-API-Key`。创建运单还需携带调用方生成的 `Idempotency-Key`。密钥应保存在服务端，避免出现在页面代码、URL、普通日志或工单中。
 
-成功返回 HTTP `202`，`data.shipment.shipment_id` 为系统订单号 `ORD-…`。它表示订单已预扣并进入自动面单任务（FedEx：Validate → Create；UPS：OAuth → 一次 Shipping，请求中的 validate 不是独立预校验），不表示已获取转单号或 PDF。初始响应的 `label_status` 为 `PENDING`，并同时返回 `label_status_message: "下单成功，正在等待面单生成"` 与 `dispatch` 状态对象；调用方应保存订单号并轮询标签状态接口。
+```text
+X-API-Key: YOUR_API_KEY
+Content-Type: application/json
+Idempotency-Key: ERP-ORDER-000001-ATTEMPT-1
+```
 
-### 查询标签状态
+- `Idempotency-Key` 为 1–256 字符，每次有意创建的新运单使用唯一值。重试原请求时，保留原键和相同请求体。
 
-`GET /shipments/:shipmentId/label`
+- 同一客户使用相同键、相同请求体重试，返回原系统订单号，不会重复创建或重复预扣。重试响应仍为受理格式，请继续查询原订单的面单状态。
 
-返回 `PENDING`、`READY`、`FAILED` 或 `UNKNOWN`，并返回可直接展示的 `label_status_message`。`dispatch.status` 进一步区分 `PENDING`（等待队列）、`VALIDATING`、`CREATING`、`READY`、`FAILED`、`UNKNOWN`、`STALLED`（超过 10 分钟待核查）和 `BLOCKED`（当前驱动不支持自动打单）；`dispatch.message` 为安全业务提示，`reasonCode` 便于程序处理。`READY` 时包含 `transfer_number`、每张面单的 `label_id` 与下载地址。`UNKNOWN` 不会自动重试，避免供应商重复创建面单。
+- 同一键配合不同请求体返回 HTTP 409。创建超时或断连不能视为失败，先按原键核查；不要直接换键重发。
 
-响应外层为 `{ "status": 1, "info": null, "time": 1780000000000, "data": { "shipment": { ... } } }`。`data.shipment` 中包括 `shipment_id`、`client_reference`、`label_status`、`label_status_message`、`dispatch`、`transfer_number`、`label_count`、`labels[]`、`label_download_url`、`failure_reason`。`labels[]` 的 `tracking_number` 是该箱承运商单号，不一定等于整票 `transfer_number`。取消订单后 `dispatch.status=CANCELLED`，但 `label_status` 可能仍为 PENDING；调用方须以 dispatch 终态停止轮询。
+- `client_reference` 是客户参考号，可以重复；它与幂等键用途不同，不能替代幂等键。
 
-### 下载标签
+- 查询接口只需 API Key，无需幂等键。订单查询仅限当前客户名下的数据。
 
-`GET /shipments/:shipmentId/label/download?label_id=...`
+## ERP / TMS 字段映射
 
-标签就绪后返回 PDF 附件。单箱订单可省略 `label_id`；多箱订单必须使用状态接口返回的具体 `label_id`。
+对接系统可将自身的产品、订单和包裹字段映射到下表。服务代码与各类标识均按字符串保存，保留前导零，不按日期或固定长度解析。
 
-成功下载为二进制响应（`Content-Type: application/pdf`，`Content-Disposition: attachment`），不要按 JSON 解析；未就绪或下载失败则返回统一 JSON 错误。UPS 若已创建运单但本地 PDF 转换失败，`dispatch.reasonCode=LABEL_PROCESSING_FAILED`，可使用原 `label_id` 再次下载触发仅限本地的 PDF 修复；不要创建新订单。
+| 对接方字段 | 本接口字段 | 处理要求 |
+| --- | --- | --- |
+| 产品 / 渠道代码 | `shipment.service` | 填写为贵司开通的服务代码。 |
+| 客户订单号 / 参考号 | `shipment.client_reference` | 用于双方核对订单，必填。 |
+| 请求流水号 | `Idempotency-Key` 请求头 | 同一次创建及其重试使用相同值。 |
+| 件数 / 箱列表 | `parcel_count` / `parcels[]` | 一箱对应一个元素，件数须与数组长度一致。 |
+| 平台单号 | `data.shipment.shipment_id` | 保存原值，后续查询和下载均使用该值。 |
+| 整票转单号 | `data.shipment.transfer_number` | 与系统订单号分别保存。 |
+| 箱件转单号 | `labels[].tracking_number` | 结合 `box_no` 关联箱件，可与整票转单号不同。 |
+| 面单文件 | `labels[].download_url` | 携带 API Key 获取 PDF 二进制，不按 Base64 或 JSON 文件解析。 |
 
-### 查询物流轨迹
+创建响应和面单响应分两步处理：先保存系统订单号，再查询面单结果。不要将 HTTP 202 或外层 `status=1` 直接映射为“面单成功”。
 
-`GET /shipments/:shipmentId/tracking`
+## 创建运单
 
-使用 `X-API-Key` 和系统订单号 `ORD-…`，无需 `Idempotency-Key`。只返回该 API Key 所属客户的订单；其他客户的订单统一返回 404。接口读取后台保存的 FedEx / UPS 轨迹，不会因客户频繁查询而再次请求承运商。建议每 10–15 分钟查询一次。
+POST `/shipments`
+
+请求根字段为 `shipment`。以下为单箱请求；一票多件时增加 `parcels` 元素并同步修改 `parcel_count`。
 
 ```json
 {
-  "status": 1,
-  "info": null,
-  "time": 1780000000000,
-  "data": {
-    "shipment": {
-      "shipment_id": "ORD-...",
-      "transfer_number": "1Z...",
-      "status": "IN_TRANSIT",
-      "sync_status": "READY",
-      "last_synced_at": "2026-10-08T08:00:00.000Z",
-      "message": null,
-      "packages": [{
-        "box_no": "ORD-...-001",
-        "tracking_number": "1Z...",
-        "status": "IN_TRANSIT",
-        "carrier_status_code": "I",
-        "carrier_description": "On the Way",
-        "sync_status": "READY",
-        "last_synced_at": "2026-10-08T08:00:00.000Z",
-        "next_sync_at": "2026-10-08T09:00:00.000Z",
-        "message": null,
-        "events": [{
-          "occurred_at": "2026-10-08T07:30:00.000Z",
-          "status": "IN_TRANSIT",
-          "carrier_status_code": "I",
-          "description": "Arrived at Facility",
-          "city": "Brussels",
-          "state": null,
-          "country_code": "BE"
-        }]
-      }]
-    }
-  }
+"shipment": {
+"client_reference": "ERP-ORDER-000001",
+"service": "YOUR_SERVICE_CODE",
+"parcel_count": 1,
+"declaration_currency": "GBP",
+"to_address": {
+"name": "Recipient Example",
+"mobile": "+447700900123",
+"address_1": "10 Sample Road",
+"city": "London",
+"country": "GB",
+"postcode": "SW1A 1AA"
+},
+"parcels": [{
+"number": "BOX-001",
+"reference": "PACKAGE-001",
+"client_weight": 1.2,
+"client_length": 20,
+"client_width": 15,
+"client_height": 10,
+"declarations": [{
+"name_cn": "手机壳",
+"name_en": "Phone case",
+"quantity": 1,
+"unit_price": 5.5,
+"origin_country": "CN",
+"hs_code": "392690"
+}]
+}]
+}
 }
 ```
 
-`status` 是独立物流状态：`PENDING`、`LABEL_CREATED`、`IN_TRANSIT`、`OUT_FOR_DELIVERY`、`DELIVERED`、`EXCEPTION`、`RETURNING`、`RETURNED`、`UNKNOWN`、`CANCELLED`，不会自动修改订单或费用状态。`sync_status` 为 `PENDING`、`PROCESSING`、`READY`、`NO_EVENTS`、`ERROR`、`STOPPED`。还没有面单或承运商扫描记录时，`packages`/`events` 可能为空；同步失败会保留上次成功事件，并返回安全提示。时间字段为 UTC ISO 8601。UPS 多箱逐箱返回；旧 FedEx 面单可能没有箱号。
+成功受理返回 HTTP `202`：
 
-## 字段与当前限制
+```json
+{
+"status": 1,
+"info": null,
+"time": 1800000000000,
+"data": { "shipment": {
+"shipment_id": "ORD-A1B2C3D4E5F6",
+"client_reference": "ERP-ORDER-000001",
+"label_status": "PENDING",
+"label_status_message": "下单成功，正在等待面单生成",
+"dispatch": {
+"status": "PENDING", "stage": "QUEUED",
+"message": "下单成功，正在等待面单生成",
+"reasonCode": "QUEUED", "retryAllowed": false
+},
+"label_status_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label",
+"label_download_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label/download"
+}}
+}
+```
 
-- `attrs` 是数组，仅允许 `elec`、`magnetic`、`danger`、`liquid`、`powder`、`paste`、`sensitive_goods`、`wood`、`textile`；当前 FedEx 两条线路均不接受非空值。
-- `taxwith`、`deliverywith`、`exportwith`、`importwith` 当前只能使用默认值，`tax_number` 必须为空；非默认值会在建单前拒绝，而非仅保存。不能把 DTO 中存在的字段误认为已映射到承运商。
-- `from_address` 与地址 `ext` 完整保存，FedEx / UPS 均使用供应商连接中配置的固定发件人，不向承运商发送 from_address。
-- `to_address.state_code` 优先于 `to_address.state` 保存并下发至 FedEx；UPS 爱尔兰线路要求省/州代码（最多 5 字符）；其他当前线路可选。
-- 税务、交货、报关、清关及物品属性只在命中国家路由明确启用、且驱动已实现对应承运商映射时可提交；未启用的字段会明确拒绝，不会被静默忽略。
-- 配置了国家路由的 `FEDEX_RELAY`、`UPS_OFFICIAL` 供应商可自动生成面单并同步轨迹。完整运单信息、供应商列表、余额、独立运费试算、取消和 Webhook 尚未开放。
+保存 `shipment_id` 后，查询返回的 `label_status_url`。响应中的相对地址应拼接本站域名，不要重复添加 `/api/open/v1`。
 
-## 异步执行
+## 请求字段
 
-面单任务使用 Redis 队列。Redis 暂时不可用时，订单和预扣仍会持久化为待处理任务，并在状态中说明“等待队列服务恢复”；API 启动后会周期检查 Redis，并在恢复后自动投递待处理任务。供应商明确失败或未知结果不会自动重试。生产环境必须运行 Redis。
+必填项由通用规则与开通服务的申报要求共同确定。数值按 JSON number 提交；国家建议使用 ISO 两字代码，重量单位为 kg，尺寸单位为 cm。请只传入本表中的字段。
 
-## UPS_OFFICIAL（2026-09-16）
+### Shipment
 
-- 通过 `shipment.service` 指定管理员向客户公开的 UPS 服务代码。发件人、UPS 账号和供应商连接均由系统内部解析，不向客户公开；仅开放已启用 Standard 国家路由的荷兰及欧盟目的国，不接受特殊清关区域。
-- 官方 Shipping 版本 v2409；UPS Standard 固定服务 11、普通自备包装、运费由公司 UPS 账号支付。客户不填写底层 serviceType。
-- UPS 创建前校验地址、配置、路由、尺寸和英文品名。英文品名必填，每箱多个品名以逗号空格合并最多 35 个可打印英文字符；其他申报项按全局配置校验。
-- 件数 1–200，仍受服务设置约束。单箱最大 70 kg，最长边 274 cm，长加围长最多 400 cm。地址最多三行，每行 35 字符；城市最多 30 字符、邮编 9 字符、收件人/公司 35 字符、电话规范为 6–15 位数字。
-- 税务/贸易/报关/清关和 attrs 只允许默认值，tax_number 为空；不生成商业发票。实际开通线路须由管理员向 UPS 核实，欧盟成员国不等于该国所有地区都免清关。
-- 生产请求会产生真实运单和预扣。不要将网页示例中的虚构地址直接用于生产验证。
+| 字段 | 类型 / 要求 | 说明 |
+| --- | --- | --- |
+| client_reference | string / 必填 | 1–100 字符，不得全为空白；客户参考号。 |
+| service | string / 必填 | 开通的服务代码；请原样填写。 |
+| parcel_count | integer / 必填 | 至少为 1，等于 parcels 长度，且满足服务件数限制。 |
+| to_address | Address / 必填 | 收件资料，见下表。 |
+| parcels | Parcel[] / 必填 | 每箱一个元素，每箱至少一条 declarations。 |
+| declaration_currency | string / 按申报要求 | EUR 或 GBP；同票申报货品使用同一币种。运费币种按所选服务约定。 |
+| from_address | Address / 可选 | 用于记录订单发件资料，可省略；面单发件资料以开通服务时的约定为准。 |
+| taxwith / exportwith / importwith | integer / 可选 | 通用请求省略或填 0；其他值须符合开通服务的业务约定。 |
+| tax_number | string / 可选 | 按税务业务约定填写；通用请求省略。taxwith 为 3 或 4 时须填写税号。 |
+| deliverywith | string / 可选 | 通用请求省略或填空字符串；贸易条款按服务业务约定填写。 |
+| attrs | string[] / 可选 | 通用请求省略或填 []。货物属性应先向业务支持确认，不能仅凭此字段申报特殊货物。 |
 
-### 标签状态的 UPS 扩展
+### Address（to_address / from_address）
 
-`transfer_number` 保存整票 ShipmentIdentificationNumber。每个 labels 元素新增：
+| 字段 | 类型 / 收件要求 | 说明 |
+| --- | --- | --- |
+| name | string / 必填 | 收件人姓名，按服务字符限制填写。 |
+| company | string / 可选 | 收件公司。 |
+| tel / mobile | string / 至少一个 | 联系电话，同时提供时优先使用 mobile；建议包含国家区号。 |
+| address_1 / address_2 / address_3 | string / 至少一段非空 | 按顺序填写地址，不要省略门牌号。地址长度及可用行数须符合所选服务要求。 |
+| city | string / 必填 | 城市。 |
+| state / state_code | string / 按目的地要求 | 省州名称或代码；同时提供时优先使用 state_code。 |
+| country | string / 必填 | 目的国 ISO 两字代码，例如 GB、NL、BE；也接受可识别的中文或英文国名。 |
+| postcode | string / 必填 | 目的地邮编，按字符串保存。 |
+| email | string / 可选 | 联系邮箱；通知方式以服务约定为准。 |
+| ext | object / 可选 | 订单地址附加信息，不用于开通额外运输服务。 |
 
-| 字段 | 含义 |
+### Parcel（parcels[]）与 Declaration（declarations[]）
+
+| 字段 | 类型 / 要求 | 说明 |
+| --- | --- | --- |
+| number | string / 可选 | 箱号；省略时自动生成，同一票非空箱号不得重复。 |
+| reference | string / 可选 | 箱件参考号，与箱号分别保存。 |
+| client_weight | number / 必填 | 箱子实重，必须大于 0。 |
+| client_length / client_width / client_height | number / 必填 | 箱子长、宽、高，均须大于 0。 |
+| declarations | Declaration[] / 必填 | 每箱至少一条货品申报。 |
+| name_cn / name_en | string / 按申报要求 | 中、英文品名，建议完整填写，避免笼统描述。 |
+| quantity | integer / 按申报要求 | 货品数量；填写时必须为正整数。 |
+| unit_price | number / 按申报要求 | 单件申报货值；填写时须大于 0，币种取 declaration_currency。 |
+| weight | number / 按申报要求 | 该条货品的申报净重；填写时大于 0，每箱申报净重合计不得超过箱重。 |
+| length / width / height | number / 可选 | 该条货品尺寸，与箱体尺寸不同；填写时不得为负数。 |
+| sku / material | string / 按申报要求 | SKU 与材质。 |
+| origin_country / hs_code | string / 按申报要求 | 原产国与 HS 编码；原产国建议填 ISO 两字代码，HS 编码按字符串保存。 |
+
+箱重、尺寸、地址和申报信息还须满足所选服务的运输要求。存在必填项缺失或不符合业务约定的选项时，请按返回提示修正，不要反复发送相同无效请求。
+
+## 转单号与面单
+
+GET `/shipments/:shipmentId/label`
+
+使用系统订单号查询。外层 `status=1` 表示查询成功；订单的面单结果须读取 `data.shipment.label_status` 与 `dispatch.status`。
+
+```json
+{
+"status": 1, "info": null, "time": 1800000000000,
+"data": { "shipment": {
+"shipment_id": "ORD-A1B2C3D4E5F6",
+"client_reference": "ERP-ORDER-000001",
+"label_status": "PENDING",
+"label_status_message": "下单成功，正在等待面单生成",
+"dispatch": { "status": "CREATING", "stage": "CREATING",
+"message": "正在生成面单", "retryAllowed": false },
+"transfer_number": null, "label_count": 0, "labels": [],
+"label_download_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label/download",
+"failure_reason": null
+}}
+}
+```
+
+面单就绪示例：
+
+```json
+{
+"status": 1, "info": null, "time": 1800000000000,
+"data": { "shipment": {
+"shipment_id": "ORD-A1B2C3D4E5F6",
+"client_reference": "ERP-ORDER-000001",
+"label_status": "READY", "label_status_message": "面单已生成，可下载",
+"dispatch": { "status": "READY", "stage": "READY",
+"message": "面单已生成，可预览或下载 PDF", "reasonCode": "LABEL_READY",
+"retryAllowed": false, "lastActivityAt": "2027-01-15T08:00:00.000Z" },
+"transfer_number": "TRACKING-EXAMPLE-001", "label_count": 1,
+"labels": [{ "label_id": "label_example_001", "box_no": "BOX-001",
+"pdf_ready": true, "tracking_number": "TRACKING-EXAMPLE-001",
+"download_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label/download?label_id=label_example_001" }],
+"label_download_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label/download",
+"failure_reason": null
+}}
+}
+```
+
+| 响应字段 | 含义 |
 | --- | --- |
-| box_no | 系统箱号，旧 FedEx 标签可为 null |
-| label_id | 下载指定标签的 ID |
-| tracking_number | 该箱 UPS TrackingNumber |
-| pdf_ready | 该标签是否已转换为 PDF |
-| download_url | 带 label_id 的下载地址 |
+| shipment_id / client_reference | 系统订单号 / 客户参考号。 |
+| label_status | PENDING 等待、READY 就绪、FAILED 失败、UNKNOWN 结果待核查。 |
+| label_status_message / dispatch.message | 可展示的业务说明；请保存原文，便于排查。 |
+| transfer_number | 整票转单号；生成前可以为 null。 |
+| label_count / labels[] | 面单数量与标签列表。逐项保存 label_id、tracking_number、download_url；box_no 可以为 null。 |
+| labels[].pdf_ready | 该张标签的 PDF 是否就绪。 |
+| failure_reason | 失败或结果待核查时的说明；正常情况下为 null。 |
 
-每箱 GIF 原图保存后无损转换 PNG，再等比嵌入 4×6 PDF，约 2 mm 白边，不使用 FedEx 裁切规则。
+### 状态处理顺序
 
-如果已取得 UPS 运单号而 PDF 转换失败，订单仍为已生成，`label_status=FAILED`，`dispatch.reasonCode=LABEL_PROCESSING_FAILED`，继续返回转单号与逐箱 labels。可重试指定 label_id 下载，仅重做本地 PDF 转换，绝不再次调用 Shipping；转换再次失败返回 HTTP 503 和同名 info.code。正常未知/拒绝状态不触发这种修复。
+1. 优先检查 `dispatch.status`：`PAUSED`（已暂停）、`CANCELLED`（已取消）、`BLOCKED`（不可处理）、`STALLED`（处理待核查）均应停止轮询并联系业务支持。即使 label_status 仍为 PENDING，也按上述状态处理。
+2. `label_status=READY` 时保存转单号，按 `labels[]` 下载面单。
+3. `label_status=FAILED` 或 `UNKNOWN` 时停止轮询，展示 failure_reason 或 dispatch.message。UNKNOWN 不等于已取消，不应重新创建运单。
+4. 其他等待状态包括 `PENDING`、`VALIDATING`、`CREATING`，建议约每 5 秒查询一次；持续未完成时联系业务支持，避免持续密集查询。
 
-多箱下载必须提供 label_id。建议每 5 秒轮询未完成任务；终态停止，超过 10 分钟 STALLED 交管理员核查。未知创建/取消不自动重试、失败不自动退款。整票取消仅由管理员使用内部统一取消入口；明确取消成功后，原预扣立即退回客户余额并写入退款流水。
+GET `/shipments/:shipmentId/label/download?label_id=...`
 
-### 错误约定
+携带 `X-API-Key`。成功响应为 `Content-Type: application/pdf` 与 `Content-Disposition: attachment`，请按二进制保存。下载错误返回 JSON，处理前应检查 HTTP 状态和 Content-Type。
 
-失败响应固定为 `{ "status": 0, "info": { "code": "...", "message": "..." }, "time": 1780000000000, "data": null }`。当前常见分类：`400 INVALID_REQUEST`（字段）、`401 API_KEY_INVALID`（密钥）、`403 ORDER_CREATION_FORBIDDEN`（客户状态或余额不足）、`404 OPEN_API_ERROR`（服务/报价不存在或订单不归属本客户）、`409 IDEMPOTENCY_CONFLICT`（同键不同请求）、`409 BUSINESS_CONFLICT`（线路/报价或面单下载冲突）、`503 LABEL_PROCESSING_FAILED`（已创建 UPS 运单但本地 PDF 失败）。其他 500/503 一般为 `OPEN_API_ERROR`。不存在已实现的 `INSUFFICIENT_BALANCE` 专用 `info.code`；余额不足应结合 HTTP 403 和 `info.message` 处理。
+单标签订单可省略 label_id；有多张标签时必须使用 labels 列表中的指定 label_id，逐张下载，不要假设一票订单只返回一张标签，也不要用数组顺序代替箱号关联。
 
-供应商异步错误不会改变原创建接口的 HTTP 202；应读取标签接口的 `dispatch.reasonCode`、`dispatch.message`。推荐未完成任务约每 5 秒轮询一次；READY 下载并停止；FAILED、UNKNOWN、BLOCKED、CANCELLED 停止并展示提示；STALLED（超过 10 分钟）停止密集查询并人工核查，不要换幂等键再次建单。客户轨迹接口建议每 10–15 分钟查询一次，不会同步调用承运商。
-UPS 发件国从供应商本地 profile 的 `shipper.countryCode` 读取，支持 `NL` 和 `BE`，不会使用调用方的 `from_address` 覆盖；比利时发件人 `stateCode` 可为空。新订单保存始发国快照，若排队期间修改始发国，将阻止错误出单。
+若 `dispatch.reasonCode=LABEL_PROCESSING_FAILED`，且响应已有转单号和标签 ID，可使用原 label_id 再次下载；仍失败时联系业务支持。此情况不应重新创建运单。
+
+## 物流轨迹
+
+GET `/shipments/:shipmentId/tracking`
+
+使用同一系统订单号查询，携带 X-API-Key。建议每 10–15 分钟查询一次；轨迹时间使用 UTC ISO 8601。
+
+```json
+{
+"status": 1, "info": null, "time": 1800000000000,
+"data": { "shipment": {
+"shipment_id": "ORD-A1B2C3D4E5F6",
+"transfer_number": "TRACKING-EXAMPLE-001",
+"status": "IN_TRANSIT", "sync_status": "READY",
+"last_synced_at": "2027-01-15T08:00:00.000Z", "message": null,
+"packages": [{
+"box_no": "BOX-001", "tracking_number": "TRACKING-EXAMPLE-001",
+"status": "IN_TRANSIT", "sync_status": "READY",
+"last_synced_at": "2027-01-15T08:00:00.000Z", "message": null,
+"events": [{ "occurred_at": "2027-01-15T07:30:00.000Z",
+"status": "IN_TRANSIT", "description": "运输中",
+"city": "London", "state": null, "country_code": "GB" }]
+}]
+}}
+}
+```
+
+| status | 说明 |
+| --- | --- |
+| PENDING / LABEL_CREATED | 等待物流信息 / 已生成面单、待揽收。 |
+| IN_TRANSIT / OUT_FOR_DELIVERY | 运输中 / 派送中。 |
+| DELIVERED / EXCEPTION | 已妥投 / 运输异常。 |
+| RETURNING / RETURNED | 退回中 / 已退回。 |
+| UNKNOWN / CANCELLED | 状态待确认 / 已取消。 |
+
+`sync_status` 可为 PENDING、PROCESSING、READY、NO_EVENTS、ERROR、STOPPED，表示轨迹数据的同步状态，与运输状态不同。ERROR 时请保留已有事件并按 message 提示处理；无扫描记录时 packages 或 events 可以为空。轨迹状态与面单状态、费用状态应分别保存。
+
+## 错误处理
+
+JSON 响应外层统一为 `{ status, info, time, data }`。status 为 1 表示本次接口调用成功，为 0 表示调用失败；time 为 Unix 毫秒时间戳。请同时检查 HTTP 状态、info.code 和业务状态。
+
+```json
+{
+"status": 0,
+"info": { "code": "ORDER_CREATION_FORBIDDEN", "message": "账户余额不足，无法创建订单" },
+"time": 1800000000000,
+"data": null
+}
+```
+
+| HTTP / info.code | 调用方处理 |
+| --- | --- |
+| 400 / INVALID_REQUEST | 字段缺失、格式或服务参数不符合要求，按提示修正。 |
+| 401 / API_KEY_INVALID | 核对 API Key 是否有效，必要时联系业务支持。 |
+| 403 / ORDER_CREATION_FORBIDDEN | 核查账户状态、服务权限及余额。 |
+| 404 / OPEN_API_ERROR | 核对服务代码或系统订单号；订单不存在或无访问权限使用相同提示。 |
+| 409 / IDEMPOTENCY_CONFLICT | 同一幂等键对应不同请求内容；先核查原请求，不要换键盲目重发。 |
+| 409 / BUSINESS_CONFLICT | 按提示检查服务参数、面单是否就绪，以及下载时是否指定正确 label_id。 |
+| 422 / ORDER_CREATION_REJECTED | 订单未满足受理要求，按业务提示核查。 |
+| 500、503 / OPEN_API_ERROR | 暂时无法处理请求。创建结果不明确时保留原幂等键，联系业务支持核查；不要直接重新创建。 |
+
+异步面单失败不会修改已返回的 HTTP 202。请通过面单查询接口读取失败原因，不要仅以创建接口是否返回报错判断出单成功。程序应处理未知错误代码，并保留 HTTP 状态、请求时间及业务提示，避免无限重试。
+
+## 接入核对
+
+- 认证信息配置在请求头中，创建、查询和下载使用同一客户 API Key。
+
+- 服务代码、系统订单号、客户参考号、箱号、整票转单号与箱件转单号分别映射并保存。
+
+- 完整验证单箱及开通范围内的多箱订单，检查标签与箱件对应关系。
+
+- 验证受理、等待、就绪、失败、未知、暂停及取消状态，确认不会因轮询或超时重复下单。
+
+- 保存本文定义的字段；对响应中其他字段保持兼容，不依赖其展示文案、编号长度或字段顺序。
+
+- 订单变更、取消及结果核查请联系业务支持。
+
+技术支持请提供 `shipment_id`、`client_reference`、请求时间、HTTP 状态及 `info.code`。排查材料中请隐藏 API Key、个人地址、电话和面单内容。

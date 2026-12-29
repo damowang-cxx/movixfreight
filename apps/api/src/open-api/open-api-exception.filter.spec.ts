@@ -16,3 +16,11 @@ test('Open API hides internal server exception details from customers', () => {
   assert.equal(body.info.code, 'OPEN_API_ERROR');
   assert.equal(JSON.stringify(body).includes('PRIVATE_'), false);
 });
+
+test('PDF download service errors use the public OPEN_API_ERROR classification', () => {
+  let body: any;
+  const response = { status: (status: number) => { assert.equal(status, 503); return response; }, json: (value: unknown) => { body = value; } };
+  new OpenApiExceptionFilter().catch(new HttpException({ code: 'LABEL_PROCESSING_FAILED', message: 'private conversion detail' }, 503), { switchToHttp: () => ({ getResponse: () => response }) } as any);
+  assert.equal(body.info.code, 'OPEN_API_ERROR');
+  assert.equal(JSON.stringify(body).includes('private'), false);
+});
