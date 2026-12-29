@@ -9,7 +9,8 @@ import { DpdRelayConfig } from './dpd-relay.config';
 import { DpdRelayConnector } from './dpd-relay.connector';
 import { NextslsDpdConfig } from './nextsls-dpd.config';
 import { NextslsDpdConnector } from './nextsls-dpd.connector';
+import { ConnectorAuditService } from './connector-audit.service';
 
 @Global()
-@Module({ imports: [SettingsModule], providers: [UpsOfficialConfig, UpsOfficialConnector, FedexRelayConfig, FedexRelayConnector, FedexRelayMapper, DpdRelayConfig, DpdRelayConnector, NextslsDpdConfig, NextslsDpdConnector], exports: [UpsOfficialConfig, UpsOfficialConnector, FedexRelayConfig, FedexRelayConnector, FedexRelayMapper, DpdRelayConfig, DpdRelayConnector, NextslsDpdConfig, NextslsDpdConnector] })
+@Module({ imports: [SettingsModule], providers: [ConnectorAuditService, UpsOfficialConfig, UpsOfficialConnector, FedexRelayConfig, FedexRelayConnector, FedexRelayMapper, DpdRelayConfig, DpdRelayConnector, NextslsDpdConfig, NextslsDpdConnector], exports: [ConnectorAuditService, UpsOfficialConfig, UpsOfficialConnector, FedexRelayConfig, FedexRelayConnector, FedexRelayMapper, DpdRelayConfig, DpdRelayConnector, NextslsDpdConfig, NextslsDpdConnector] })
 export class ConnectorsModule {}

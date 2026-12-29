@@ -14,6 +14,7 @@ import { ProductsService } from '../products/products.service';
 import { TrackingService } from '../tracking/tracking.service';
 import { normalizeClientReference } from './client-reference';
 import { NEXTSLS_DPD_DRIVER } from '../connectors/nextsls-dpd-routing';
+import { connectorLogCutoff } from '../connectors/connector-audit.service';
 
 export type ItemInput = { chineseName?: string; englishName?: string; material?: string; originCountryCode?: string; harmonizedCode?: string; quantity?: number; unitDeclaredValue?: string; declaredValueCurrency?: 'EUR' | 'GBP'; sku?: string; itemWeightKg?: string; itemLengthCm?: string; itemWidthCm?: string; itemHeightCm?: string };
 export type BoxInput = { boxNo?: string; reference?: string; estimatedChargeableKg?: string; weightKg: string; lengthCm: string; widthCm: string; heightCm: string; items: ItemInput[] };
@@ -72,6 +73,7 @@ export class OrdersService {
         ? { create: { status: ShipmentDispatchJobStatus.PENDING, stage: 'QUEUED', reasonCode: 'QUEUED', publicMessage: '订单已受理，正在等待面单生成' } }
         : { create: { status: ShipmentDispatchJobStatus.BLOCKED, stage: 'UNSUPPORTED', reasonCode: 'DRIVER_NOT_SUPPORTED', publicMessage: '当前供应商连接暂不支持自动生成面单' } };
       const routeSnapshot = { driverCode: resolved.supplier.driverCode, environment: resolved.supplier.environment, accountFingerprint: resolved.accountFingerprint ?? null, shipperCountryCode: resolved.shipperCountryCode ?? null, packageOrder: normalizedInput.boxes.map(box => box.boxNo), boxEstimatedChargeableKg: normalizedInput.boxes.map(box => ({ boxNo: box.boxNo, estimatedChargeableKg: box.estimatedChargeableKg ?? null })), routeId: resolved.route.id, routeCode: resolved.route.code, routeName: resolved.route.name, routeType: resolved.route.routeType, supplierId: resolved.supplier.id, supplierCode: resolved.supplier.code, supplierName: resolved.supplier.name, carrierServiceType: resolved.supplier.driverCode === NEXTSLS_DPD_DRIVER ? quote.carrierServiceCode : resolved.route.carrierServiceType, postcodeRuleVersion: quote.postcodeRuleVersion, postcodeMatchedRule: quote.postcodeMatchedRule, fieldSchema: resolved.route.fieldSchema, internalServiceId: service.id, internalServiceCode: service.code };
+      if (resolved.supplier.driverCode === NEXTSLS_DPD_DRIVER) Object.assign(routeSnapshot, { supplierReference: orderNo, supplierBoxReferences: normalizedInput.boxes.map((box, index) => ({ boxNo: box.boxNo, reference: `P${String(index + 1).padStart(4, '0')}` })) });
       const order = await tx.order.create({ data: { orderNo, idempotencyKey: normalizedInput.idempotencyKey, customerId, serviceId: service.id, supplierRouteId: resolved.route.id, supplierRouteSnapshot: routeSnapshot as Prisma.InputJsonValue, shipmentStatus: ShipmentStatus.SUBMITTED, feeStatus: FeeStatus.PRECHARGED, currency: quote.currency, estimatedChargeableKg: normalizedInput.estimatedChargeableKg, prechargedAmount: precharge, recipientName: normalizedInput.recipientName, recipientCompany: normalizedInput.recipientCompany, recipientPhone: normalizedInput.recipientPhone, recipientCountryCode: normalizedInput.recipientCountryCode, recipientPostcode: normalizedInput.recipientPostcode, recipientCity: normalizedInput.recipientCity, recipientState: normalizedInput.recipientState ?? null, recipientAddressRaw: recipientAddress.raw, recipientAddressLine1: recipientAddress.line1, recipientAddressLine2: recipientAddress.line2, recipientAddressLine3: recipientAddress.line3, recipientResidential: normalizedInput.recipientResidential ?? false, clientReference: normalizedInput.clientReference?.trim() || null, taxWith: normalizedInput.taxWith ?? 0, taxNumber: normalizedInput.taxNumber?.trim() || null, deliveryWith: normalizedInput.deliveryWith ?? '', exportWith: normalizedInput.exportWith ?? 0, importWith: normalizedInput.importWith ?? 0, shipmentAttrs: (normalizedInput.shipmentAttrs ?? []) as Prisma.InputJsonValue, fromAddress: normalizedInput.fromAddress as Prisma.InputJsonValue | undefined, toAddress: normalizedInput.toAddress as Prisma.InputJsonValue | undefined, boxes: { create: normalizedInput.boxes.map(({ estimatedChargeableKg: _estimatedChargeableKg, ...box }) => ({ ...box, items: { create: box.items.map((item) => this.normalizeItem(item)) } })) }, dispatchJob, feeLines: { create: [
         { feeType: 'SURCHARGE_RULES', amount: '0', currency: quote.currency, snapshot: JSON.parse(JSON.stringify(quote.surchargeSnapshot)) },
         ...quote.surchargeItems.map(item => ({ feeType: `SURCHARGE_${item.code}`, amount: item.price, currency: quote.currency, snapshot: JSON.parse(JSON.stringify(item)) })),
@@ -266,11 +268,21 @@ export class OrdersService {
         service: { include: { supplier: { include: { carrier: { select: { code: true, name: true } } } } } },
         boxes: { include: { items: true } }, feeLines: true,
         labels: { select: { id: true, trackingNumber: true, contentType: true, box: { select: { boxNo: true } }, createdAt: true } },
-        connectorCalls: { orderBy: { createdAt: 'desc' }, take: 20 }, dispatchJob: true,
+        connectorCalls: { where: { createdAt: { gte: connectorLogCutoff() } }, orderBy: { createdAt: 'desc' }, take: 20 }, dispatchJob: true,
       },
     });
     if (!order) throw new NotFoundException('订单不存在');
     return { ...order, carrierTrackingNumber: this.displayTrackingNumber(order), boxes: order.boxes.map(box => ({ ...box, carrierTrackingNumber: order.service.supplier.driverCode === 'DPD_RELAY_UK' ? order.labels.find(label => label.box?.boxNo === box.boxNo)?.trackingNumber ?? (order.boxes.length === 1 ? box.carrierTrackingNumber : null) : box.carrierTrackingNumber })), connectorCapabilities: getConnectorDriver(order.service.supplier.driverCode)?.capabilities, dispatch: this.dispatchSummary(order, true) };
+  }
+  async connectorLogsForAdmin(orderId: string, page = 1, pageSize = 20) {
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new BadRequestException('日志分页参数无效');
+    if (!await this.prisma.order.findUnique({ where: { id: orderId }, select: { id: true } })) throw new NotFoundException('订单不存在');
+    const where = { orderId, createdAt: { gte: connectorLogCutoff() } };
+    const [items, total] = await Promise.all([
+      this.prisma.connectorCallLog.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * pageSize, take: pageSize }),
+      this.prisma.connectorCallLog.count({ where }),
+    ]);
+    return { items, total, page, pageSize, retentionDays: 30 };
   }
   async getLabelForAdmin(orderId: string, labelId: string) { const label = await this.prisma.shipmentLabel.findFirst({ where: { id: labelId, orderId }, select: { id: true, trackingNumber: true, contentType: true, content: true, sourceContent: true } }); if (!label) throw new NotFoundException('面单不存在'); return this.upsLabels ? this.upsLabels.ensure(label) : label; }
   async getForCustomer(customerId: string, orderId: string) {
@@ -333,10 +345,16 @@ export class OrdersService {
     const now = Date.now();
     const base = { retryAllowed: false };
     if (terminalOrderStatus === ShipmentStatus.UNKNOWN) return { ...base, status: 'UNKNOWN', stage: 'UNKNOWN', reasonCode: 'SUPPLIER_RESULT_UNKNOWN', message: admin && job?.status === ShipmentDispatchJobStatus.UNKNOWN && job.publicMessage ? job.publicMessage : '订单处理结果待确认，请勿重复下单并联系管理员核查', lastActivityAt: job?.updatedAt ?? null };
+    if (terminalOrderStatus === ShipmentStatus.FAILED) return { ...base, status: 'FAILED', stage: 'FAILED', reasonCode: job?.reasonCode ?? 'SHIPMENT_FAILED', message: (admin || job?.reasonCode === 'SUPPLIER_REJECTED') && job?.publicMessage ? job.publicMessage : '下单失败，请联系管理员核查', lastActivityAt: job?.updatedAt ?? null, ...(admin && job?.errorMessage ? { technicalDetail: job.errorMessage } : {}) };
     if (terminalOrderStatus === ShipmentStatus.CANCELLED) return { ...base, status: 'CANCELLED', stage: 'CANCELLED', message: '订单已取消', reasonCode: 'ORDER_CANCELLED', lastActivityAt: job?.updatedAt ?? null };
     if (terminalOrderStatus === ShipmentStatus.GENERATED && job?.reasonCode === 'LABEL_PROCESSING_FAILED') return { ...base, status: 'FAILED', stage: 'PDF_PROCESSING', reasonCode: 'LABEL_PROCESSING_FAILED', message: '运单已生成，PDF 处理失败；再次预览/下载仅重做本地转换，不会重复打单', lastActivityAt: job.updatedAt };
     if (terminalOrderStatus === ShipmentStatus.GENERATED || (job?.status === ShipmentDispatchJobStatus.COMPLETED && order.labels.length > 0)) return { ...base, status: 'READY', stage: 'READY', message: '面单已生成，可预览或下载 PDF', reasonCode: 'LABEL_READY', lastActivityAt: job?.updatedAt ?? null };
     if (!job) return { ...base, status: 'BLOCKED', stage: 'UNSUPPORTED', message: '该历史订单未纳入自动面单任务，请联系管理员核查', reasonCode: 'DISPATCH_JOB_MISSING', lastActivityAt: null };
+    if (terminalOrderStatus === ShipmentStatus.GENERATING && ['LABEL_WAIT', 'LABEL_POLL'].includes(job.stage) && [ShipmentDispatchJobStatus.PENDING, ShipmentDispatchJobStatus.PROCESSING].includes(job.status)) {
+      const stale = job.updatedAt && now - new Date(job.updatedAt).getTime() >= 10 * 60_000;
+      const failed = job.reasonCode === 'LABEL_QUERY_FAILED';
+      return { ...base, status: stale || failed ? 'STALLED' : job.stage === 'LABEL_POLL' ? 'CREATING' : 'PENDING', stage: job.stage, reasonCode: stale ? 'LABEL_POLL_STALLED' : failed ? 'LABEL_QUERY_FAILED' : 'LABEL_PENDING', message: stale ? '面单查询超过 10 分钟未继续执行，请管理员核查 Worker 状态' : failed ? '供应商面单查询失败，系统将继续查询，请管理员核查错误详情' : '供应商已接单，正在等待 DPD 转单号和面单', lastActivityAt: job.updatedAt, ...(admin && job.errorMessage ? { technicalDetail: job.errorMessage } : {}) };
+    }
     const referenceAt = job.status === ShipmentDispatchJobStatus.PROCESSING ? job.startedAt ?? job.claimedAt ?? job.updatedAt : job.queuedAt ?? job.updatedAt;
     if ([ShipmentDispatchJobStatus.PENDING, ShipmentDispatchJobStatus.PROCESSING].includes(job.status) && referenceAt && now - new Date(referenceAt).getTime() >= 10 * 60_000) {
       const waitingWorker = job.status === ShipmentDispatchJobStatus.PENDING;
@@ -412,5 +430,5 @@ export class OrdersService {
     });
   }
   private normalizeItem(item: ItemInput) { return { chineseName: item.chineseName?.trim() || null, englishName: item.englishName?.trim() || null, material: item.material?.trim() || null, originCountryCode: item.originCountryCode?.trim().toUpperCase() || null, harmonizedCode: item.harmonizedCode?.trim() || null, quantity: item.quantity ?? null, unitDeclaredValue: item.unitDeclaredValue?.trim() || null, declaredValueCurrency: item.declaredValueCurrency ?? null, sku: item.sku?.trim() || null, itemWeightKg: item.itemWeightKg?.trim() || null, itemLengthCm: item.itemLengthCm?.trim() || null, itemWidthCm: item.itemWidthCm?.trim() || null, itemHeightCm: item.itemHeightCm?.trim() || null }; }
-  private number(prefix: string) { return `${prefix}-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomUUID().slice(0, 8).toUpperCase()}`; }
+  private number(prefix: string) { return prefix === 'ORD' ? `ORD-${randomUUID().replaceAll('-', '').slice(0, 12).toUpperCase()}` : `${prefix}-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomUUID().slice(0, 8).toUpperCase()}`; }
 }

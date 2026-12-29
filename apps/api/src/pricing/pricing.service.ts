@@ -5,6 +5,7 @@ import { calculateCustomerQuote, calculateSupplierPriceColumnCost, calculateVolu
 import { calculateSurcharges, validateRules, type SurchargeRule, type Variables } from './surcharge-rules';
 import * as XLSX from 'xlsx';
 import { NEXTSLS_DPD_DRIVER, resolveNextslsDpdService } from '../connectors/nextsls-dpd-routing';
+import { profitMatrixCosts } from './profit-matrix-costs';
 
 type ProfitRow = { countryCode: string; mode: ProfitMode; value: string };
 type ProfitVersionInput = { serviceId: string; versionNo: string; scope: ProfitScope; scopeTargetId?: string | null; sourceCostVersionId?: string | null; defaultMode?: ProfitMode; defaultValue?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo?: string | null; rows?: ProfitRow[] };
@@ -172,7 +173,8 @@ export class PricingService {
   profitVersions() { return this.prisma.serviceProfitVersion.findMany({ include: { service: { select: { code: true, name: true } }, rows: true }, orderBy: { effectiveFrom: 'desc' } }); }
   async profitService(serviceId: string) {
     const service = await this.prisma.service.findUnique({ where: { id: serviceId }, include: { supplier: { include: { carrier: true, costVersions: { include: { countries: { include: { country: true } }, rows: { include: { tiers: { orderBy: { minKg: 'asc' } } } } }, orderBy: { effectiveFrom: 'desc' } } } }, profitVersions: { include: { sourceCostVersion: { include: { countries: { include: { country: true } }, rows: { include: { tiers: { orderBy: { minKg: 'asc' } } } } } }, rows: true, changeLogs: { orderBy: { createdAt: 'desc' }, take: 20 } }, orderBy: { effectiveFrom: 'desc' } } } });
-    if (!service) throw new NotFoundException('服务不存在'); return service;
+    if (!service) throw new NotFoundException('服务不存在');
+    return { ...service, profitVersions: service.profitVersions.map(version => ({ ...version, matrixCostVersions: profitMatrixCosts(service.supplier.driverCode, version, service.supplier.costVersions, version.sourceCostVersion) })) };
   }
   async createProfitVersion(input: ProfitVersionInput, operatorId?: string) {
     const normalized = await this.normalizeProfitVersion(input); const created = await this.prisma.serviceProfitVersion.create({ data: { ...normalized, rows: { create: normalized.rows } }, include: { rows: true } });
@@ -196,20 +198,30 @@ export class PricingService {
   }
 
   async profitMatrixExport(versionId: string) {
-    const version = await this.prisma.serviceProfitVersion.findUnique({ where: { id: versionId }, include: { rows: true, sourceCostVersion: { include: { countries: { include: { country: true } }, rows: { include: { tiers: { orderBy: { minKg: 'asc' } } } } } } } });
+    const costInclude = { countries: { include: { country: true } }, rows: { include: { tiers: { orderBy: { minKg: 'asc' as const } } } } };
+    const version = await this.prisma.serviceProfitVersion.findUnique({ where: { id: versionId }, include: { rows: true, sourceCostVersion: { include: costInclude }, service: { include: { supplier: { include: { costVersions: { include: costInclude } } } } } } });
     if (!version) throw new NotFoundException('利润版本不存在');
-    const cost = version.sourceCostVersion; if (!cost) throw new BadRequestException('该利润版本尚未选择用于映射的成本表，无法导出矩阵');
-    const columns = cost.rows; const countryNames = columns.map((column) => column.countryCode);
-    const titles = columns.map((column) => `${cost.countries.find((country) => country.countryCode === column.countryCode)?.country.chineseName ?? column.countryCode}${columns.filter((item) => item.countryCode === column.countryCode).length > 1 ? `（${column.postcodeRuleStart || '默认'}）` : ''}`);
-    const tierKeys = [...new Map(columns.flatMap((column) => column.tiers.map((tier) => [`${tier.minKg.toString()}|${tier.maxKg.toString()}|${tier.billingUnit}`, tier]))).entries()];
-    const calculated = (base: Prisma.Decimal, countryCode: string) => { const rule = version.rows.find((row) => row.countryCode === countryCode) ?? { mode: version.defaultMode, value: version.defaultValue }; return rule.mode === ProfitMode.PERCENT_OF_COST ? base.mul(new Prisma.Decimal(1).plus(new Prisma.Decimal(rule.value).div(100))).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed(4) : base.plus(rule.value).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed(4); };
-    const spreadsheetRows: Array<Array<string>> = [['重量段', '计价单位', ...titles]];
-    for (const [, tier] of tierKeys) { const current = tier!; spreadsheetRows.push([`${current.minKg.toString()}-${current.maxKg.greaterThanOrEqualTo('999999') ? '不限' : current.maxKg.toString()}`, current.billingUnit === CostBillingUnit.PER_SHIPMENT ? '按票' : current.billingUnit === CostBillingUnit.PER_BOX ? '按箱' : '每KG', ...columns.map((column) => { const matched = column.tiers.find((item) => item.minKg.equals(current.minKg) && item.maxKg.equals(current.maxKg) && item.billingUnit === current.billingUnit); return matched ? calculated(matched.fixedAmount, column.countryCode) : '—'; })]);
+    const costs = profitMatrixCosts(version.service.supplier.driverCode, version, version.service.supplier.costVersions, version.sourceCostVersion);
+    if (!costs.length) throw new BadRequestException('该利润版本暂无可预览的成本表，请检查成本表币种、状态和有效期');
+    if (costs.some(cost => !cost.rows.length)) throw new BadRequestException('预览成本表尚未填写价格矩阵，请先补全后导出');
+    const workbook = XLSX.utils.book_new();
+    for (const [index, cost] of costs.entries()) {
+      const columns = cost.rows; const countryNames = columns.map((column) => column.countryCode);
+      const titles = columns.map((column) => `${cost.countries.find((country) => country.countryCode === column.countryCode)?.country.chineseName ?? column.countryCode}${columns.filter((item) => item.countryCode === column.countryCode).length > 1 ? `（${column.postcodeRuleStart || '默认'}）` : ''}`);
+      const tierKeys = [...new Map(columns.flatMap((column) => column.tiers.map((tier) => [`${tier.minKg.toString()}|${tier.maxKg.toString()}|${tier.billingUnit}`, tier]))).entries()];
+      const calculated = (base: Prisma.Decimal, countryCode: string) => { const rule = version.rows.find((row) => row.countryCode === countryCode) ?? { mode: version.defaultMode, value: version.defaultValue }; return rule.mode === ProfitMode.PERCENT_OF_COST ? base.mul(new Prisma.Decimal(1).plus(new Prisma.Decimal(rule.value).div(100))).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed(4) : base.plus(rule.value).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed(4); };
+      const spreadsheetRows: Array<Array<string>> = [['重量段', '计价单位', ...titles]];
+      for (const [, tier] of tierKeys) { const current = tier!; spreadsheetRows.push([`${current.minKg.toString()}-${current.maxKg.greaterThanOrEqualTo('999999') ? '不限' : current.maxKg.toString()}`, current.billingUnit === CostBillingUnit.PER_SHIPMENT ? '按票' : current.billingUnit === CostBillingUnit.PER_BOX ? '按箱' : '每KG', ...columns.map((column) => { const matched = column.tiers.find((item) => item.minKg.equals(current.minKg) && item.maxKg.equals(current.maxKg) && item.billingUnit === current.billingUnit); return matched ? calculated(matched.fixedAmount, column.countryCode) : '—'; })]);
+      }
+      const rule = (countryCode: string) => version.rows.find((row) => row.countryCode === countryCode) ?? { mode: version.defaultMode, value: version.defaultValue };
+      spreadsheetRows.push(['利润方式', '', ...countryNames.map((countryCode) => rule(countryCode).mode === ProfitMode.PERCENT_OF_COST ? '成本百分比' : '固定加价')]);
+      spreadsheetRows.push(['利润值', '', ...countryNames.map((countryCode) => rule(countryCode).value.toString())]);
+      if (version.service.supplier.driverCode === NEXTSLS_DPD_DRIVER) {
+        spreadsheetRows.push(['成本表版本', '', cost.versionNo], ['服务代码', '', cost.carrierServiceCode ?? ''], ['成本币种', '', cost.currency], ['成本生效开始', '', cost.effectiveFrom.toISOString()], ['成本生效结束', '', cost.effectiveTo?.toISOString() ?? '长期'], ['适用箱数', '', `${cost.minBoxes}-${cost.maxBoxes ?? '不限'}`], ['适用总重 kg', '', `${cost.minWeightKg}-${cost.maxWeightKg ?? '不限'}`]);
+      }
+      const worksheet = XLSX.utils.aoa_to_sheet(spreadsheetRows);
+      XLSX.utils.book_append_sheet(workbook, worksheet, costs.length === 1 && !cost.carrierServiceCode ? '利润价格矩阵' : `${cost.carrierServiceCode ?? '成本'}-${index + 1}`);
     }
-    const rule = (countryCode: string) => version.rows.find((row) => row.countryCode === countryCode) ?? { mode: version.defaultMode, value: version.defaultValue };
-    spreadsheetRows.push(['利润方式', '', ...countryNames.map((countryCode) => rule(countryCode).mode === ProfitMode.PERCENT_OF_COST ? '成本百分比' : '固定加价')]);
-    spreadsheetRows.push(['利润值', '', ...countryNames.map((countryCode) => rule(countryCode).value.toString())]);
-    const worksheet = XLSX.utils.aoa_to_sheet(spreadsheetRows); const workbook = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(workbook, worksheet, '利润价格矩阵');
     return { filename: `${version.versionNo}-利润价格表.xlsx`, content: XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer };
   }
 

@@ -86,14 +86,18 @@ test('新智慧 DPD 普通与偏远邮编选择不同的 001/002 成本版本', 
   const pricing = new PricingService({
     country: { createMany: async () => ({}), findFirst: async () => ({ code: 'GB' }) },
     service: { findUnique: async () => ({ enabled: true, supplierId: 'NEXTSLS1', code: 'DPD_UK', billingMethod: 'WEIGHT', measurementMethod: 'PER_SHIPMENT', supplier: { enabled: true, driverCode: 'NEXTSLS_DPD_UK', businessConfig: {}, carrier: { enabled: true, fuelSurcharges: [] } } }) },
+    customerLevelAssignment: { findFirst: async () => null },
+    customerGroupAssignment: { findFirst: async () => null },
+    serviceProfitVersion: { findMany: async ({ where }: any) => where.scope === 'DEFAULT' ? [{ id: 'p1', versionNo: 'profit1', scope: 'DEFAULT', scopeTargetId: null, sourceCostVersionId: 'cost-001', defaultMode: 'FIXED_AMOUNT', defaultValue: d(1), rows: [] }] : [] },
     supplierCostVersion: { findMany: async ({ where }: any) => { selected.push(where.carrierServiceCode); return [{ versionNo: `cost-${where.carrierServiceCode}`, carrierServiceCode: where.carrierServiceCode, currency: 'GBP', minWeightKg: d(0), maxWeightKg: d(10), minBoxes: 1, maxBoxes: 10, rows: [{ countryCode: 'GB', postcodeRuleType: 'DEFAULT', postcodeRuleStart: '', minimumPerBox: d(0), minimumPerShipment: d(0), registrationFee: d(0), operationFeePerKg: d(0), tiers: [{ minKg: d(0), maxKg: d(10), fixedAmount: d(where.carrierServiceCode === '002' ? 8 : 5), billingUnit: 'PER_SHIPMENT' }] }] }]; } },
   } as any);
-  (pricing as any).resolveProfitVersion = async () => ({ version: { versionNo: 'profit1', id: 'p1', scope: 'DEFAULT' }, row: { countryCode: 'GB', mode: 'FIXED_AMOUNT', value: d(0) } });
   const ordinary = await pricing.quote('customer1', 'service1', 'GB', ['1'], 'SW1A 1AA');
   const remote = await pricing.quote('customer1', 'service1', 'GB', ['1'], 'BT1 1AA');
   assert.deepEqual(selected, ['001', '002']);
   assert.equal(ordinary.costVersion, 'cost-001');
   assert.equal(remote.costVersion, 'cost-002');
-  assert.equal(ordinary.total, '5.00');
-  assert.equal(remote.total, '8.00');
+  assert.equal(ordinary.profitVersion, 'profit1');
+  assert.equal(remote.profitVersion, 'profit1');
+  assert.equal(ordinary.total, '6.00');
+  assert.equal(remote.total, '9.00');
 });

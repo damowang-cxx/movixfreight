@@ -11,6 +11,7 @@ import { DpdRelayConnector, DpdRequestError } from '../connectors/dpd-relay.conn
 import { NextslsDpdConfig } from '../connectors/nextsls-dpd.config';
 import { NextslsDpdConnector, NextslsRequestError } from '../connectors/nextsls-dpd.connector';
 import { mapNextslsDpdTracking } from '../connectors/nextsls-dpd.tracking';
+import { nextslsReference } from '../connectors/nextsls-dpd-reference';
 import { mapDpdTrack } from '../connectors/dpd-relay.tracking';
 import { mapFedexTrack, mapUpsTrack, type TrackingResult, type TrackingStatus } from './tracking.mapper';
 import { trackingWeightProbe, weightProbeConfig } from './tracking-weight-probe';
@@ -173,7 +174,7 @@ export class TrackingService {
       } else if (row.driverCode === 'NEXTSLS_DPD_UK' && this.nextslsConfig && this.nextsls) {
         const profile = this.nextslsConfig.connection(supplier.code, supplier.environment);
         if (snapshot?.accountFingerprint !== this.nextslsConfig.accountFingerprint(profile)) throw new Error('新智慧 DPD 原账号或发件仓已改变');
-        rawResponse = (await this.nextsls.post(profile, 'get_tracking', { shipment: { client_reference: row.order.orderNo, tracking_number: row.trackingNumber, language: 'en' } })).body;
+        rawResponse = (await this.nextsls.post(profile, 'get_tracking', { shipment: { client_reference: nextslsReference(row.order), tracking_number: row.trackingNumber, language: 'en' } }, { orderId: row.orderId })).body;
         result = mapNextslsDpdTracking(rawResponse, row.trackingNumber);
       } else throw new Error('当前供应商驱动未实现轨迹查询');
       const status = result.status === 'UNKNOWN' && !result.events.length ? 'LABEL_CREATED' : result.status;

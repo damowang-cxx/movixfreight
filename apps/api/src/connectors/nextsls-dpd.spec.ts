@@ -36,4 +36,9 @@ test('new supplier mapper sends the saved selected service and preserves multi-p
   assert.deepEqual(result.shipment.parcels.map(parcel => parcel.number), ['BOX-2', 'BOX-1']);
   assert.equal(result.shipment.client_reference, 'ORD-1');
   assert.equal(result.shipment.parcel_count, 2);
+  order.supplierRouteSnapshot.supplierReference = 'ORD-123456789ABC';
+  order.supplierRouteSnapshot.supplierBoxReferences = [{ boxNo: 'BOX-1', reference: 'P0001' }, { boxNo: 'BOX-2', reference: 'P0002' }];
+  const compact = buildNextslsDpdShipment(order, profile);
+  assert.equal(compact.shipment.client_reference.length, 16);
+  assert.deepEqual(compact.shipment.parcels.map(parcel => parcel.number), ['P0002', 'P0001']);
 });

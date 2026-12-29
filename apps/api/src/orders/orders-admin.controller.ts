@@ -4,7 +4,7 @@ import { AdminRole } from '@prisma/client';
 import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { Transform, Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Matches, Min, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Matches, Max, Min, ValidateNested } from 'class-validator';
 import { CurrentUser, RequireAdminRoles } from '../auth/decorators';
 import type { AuthPrincipal } from '../auth/auth.types';
 import { ShipmentOperationsService } from './shipment-operations.service';
@@ -20,6 +20,7 @@ export class CreateAdminOrderDto { @ClientReference() clientReference!: string; 
 export class ImportOrderPayloadDto { @ClientReference() clientReference!: string; @IsString() supplierId!: string; @IsString() recipientName!: string; @IsOptional() @IsString() recipientCompany?: string; @IsOptional() @IsString() recipientPhone?: string; @IsString() recipientCountryCode!: string; @IsString() recipientPostcode!: string; @IsString() recipientCity!: string; @IsOptional() @IsString() recipientState?: string; @IsOptional() @IsString() recipientAddress?: string; @IsOptional() @IsString() recipientAddressLine1?: string; @IsOptional() @IsString() recipientAddressLine2?: string; @IsOptional() @IsString() recipientAddressLine3?: string; @IsOptional() @IsBoolean() recipientResidential?: boolean; @Matches(/^\d+(\.\d{1,3})?$/) estimatedChargeableKg!: string; @IsOptional() @IsInt() taxWith?: number; @IsOptional() @IsString() taxNumber?: string; @IsOptional() @IsString() deliveryWith?: string; @IsOptional() @IsInt() exportWith?: number; @IsOptional() @IsInt() importWith?: number; @IsOptional() @IsArray() @IsString({ each: true }) shipmentAttrs?: string[]; @IsArray() @ValidateNested({ each: true }) @Type(() => AdminBoxDto) boxes!: AdminBoxDto[]; }
 class ImportOrderDto { @IsInt() @Min(1) rowNo!: number; @IsString() customerId!: string; @ValidateNested() @Type(() => ImportOrderPayloadDto) order!: ImportOrderPayloadDto; }
 class ImportOrdersDto { @IsString() sourceFileName!: string; @IsArray() @ValidateNested({ each: true }) @Type(() => ImportOrderDto) rows!: ImportOrderDto[]; }
+class ConnectorLogsQueryDto { @IsOptional() @Type(() => Number) @IsInt() @Min(1) page?: number; @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize?: number; }
 
 @ApiTags('Admin Orders')
 @RequireAdminRoles(AdminRole.SUPER_ADMIN, AdminRole.OPERATIONS)
@@ -44,6 +45,8 @@ export class OrdersAdminController {
   commitImport(@Body() input: ImportOrdersDto) { return this.orders.importForAdmin(input.sourceFileName, input.rows); }
   @Get(':orderId')
   get(@Param('orderId') orderId: string) { return this.orders.getForAdmin(orderId); }
+  @Get(':orderId/connector-logs')
+  connectorLogs(@Param('orderId') orderId: string, @Query() query: ConnectorLogsQueryDto) { return this.orders.connectorLogsForAdmin(orderId, query.page, query.pageSize); }
   @Post(':orderId/fedex/validate')
   validateFedex(@Param('orderId') orderId: string) { return this.fedex.validate(orderId); }
   @Post(':orderId/fedex/create')

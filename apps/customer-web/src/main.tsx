@@ -16,7 +16,7 @@ const assistMode = Boolean(assistNonce);
 const ASSIST_TOKEN_KEY = 'movix.customer.assist.token';
 const ASSIST_ADMIN_KEY = 'movix.customer.assist.admin';
 
-const shipmentStatusLabels: Record<string, string> = { SUBMITTED: '已下单', GENERATING: '面单生成中', GENERATED: '已生成面单', RECEIVED: '已收货', RETURNED: '已退件', CANCELLED: '已取消', FAILED: '面单生成失败', UNKNOWN: '面单生成结果未知' };
+const shipmentStatusLabels: Record<string, string> = { SUBMITTED: '已下单', GENERATING: '面单生成中', GENERATED: '已生成面单', RECEIVED: '已收货', RETURNED: '已退件', CANCELLED: '已取消', FAILED: '下单失败', UNKNOWN: '面单生成结果未知' };
 const feeStatusLabels: Record<string, string> = { PRECHARGED: '已预扣（待最终确认）', FINAL_WEIGHT_PENDING: '最终收费重待确认', RECONCILIATION_PENDING: '待会计核对', RECONCILED: '已出账', REFUNDED: '已退款', ADJUSTED: '已调整' };
 const walletLedgerLabels: Record<string, string> = {
   OPENING_BALANCE: '期初余额',
@@ -28,13 +28,13 @@ const walletLedgerLabels: Record<string, string> = {
   RECONCILIATION_REFUND: '对账退款',
   REVERSAL: '冲正',
 };
-const dispatchStatusLabels: Record<string, string> = { PENDING: '等待面单生成', VALIDATING: '正在校验', CREATING: '正在生成面单', READY: '面单已生成', FAILED: '生成失败', UNKNOWN: '生成结果未知', STALLED: '生成异常待核查', BLOCKED: '暂不支持自动打单', CANCELLED: '订单已取消' };
+const dispatchStatusLabels: Record<string, string> = { PENDING: '等待面单生成', VALIDATING: '正在校验', CREATING: '正在生成面单', READY: '面单已生成', FAILED: '下单失败', UNKNOWN: '未知错误', STALLED: '生成异常待核查', BLOCKED: '暂不支持自动打单', CANCELLED: '订单已取消' };
 const trackingStatusLabels: Record<string, string> = { PENDING: '等待面单', LABEL_CREATED: '待承运商揽收', IN_TRANSIT: '运输中', OUT_FOR_DELIVERY: '派送中', DELIVERED: '已妥投', EXCEPTION: '运输异常', RETURNING: '退回中', RETURNED: '已退回', UNKNOWN: '状态待确认', CANCELLED: '已取消' };
 function trackingStatusLabel(value: unknown) { return trackingStatusLabels[String(value ?? '')] ?? '待更新'; }
 function shipmentStatusLabel(value: unknown) { const code = String(value ?? ''); return shipmentStatusLabels[code] ?? (code || '—'); }
 function feeStatusLabel(value: unknown) { const code = String(value ?? ''); return feeStatusLabels[code] ?? (code || '—'); }
 function dispatchStatusLabel(value: unknown) { const code = String(value ?? ''); return dispatchStatusLabels[code] ?? (code || '—'); }
-function isPendingDispatch(order: any) { return !['READY', 'FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED', 'CANCELLED'].includes(String(order.dispatch?.status ?? 'PENDING')); }
+function isPendingDispatch(order: any) { if (['LABEL_WAIT', 'LABEL_POLL'].includes(order.dispatch?.stage)) return true; return !['READY', 'FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED', 'CANCELLED'].includes(String(order.dispatch?.status ?? 'PENDING')); }
 function labelPdfFilename(label: any) { return `label-${String(label.trackingNumber ?? label.id ?? 'label').replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`; }
 function downloadFile(blob: Blob, filename: string) { const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 60_000); }
 function downloadPdf(blob: Blob, filename: string) { downloadFile(new Blob([blob], { type: 'application/pdf' }), filename); }

@@ -7,6 +7,13 @@ function service() {
   return new OrdersService({} as any, {} as any, {} as any, {} as any);
 }
 
+test('新系统订单号保留 ORD 前缀并缩短为 16 字符，账务流水编号格式独立', () => {
+  const orderNo = (service() as any).number('ORD');
+  assert.match(orderNo, /^ORD-[A-F0-9]{12}$/);
+  assert.equal(orderNo.length, 16);
+  assert.match((service() as any).number('LED'), /^LED-\d{8}-[A-F0-9]{8}$/);
+});
+
 test('保留客户箱号，并为缺失箱号生成订单号前缀且避免冲突', () => {
   const normalized = (service() as any).normalizeBoxNumbers([
     { boxNo: 'CUSTOM-01', weightKg: '1', lengthCm: '1', widthCm: '1', heightCm: '1', items: [] },
@@ -46,4 +53,26 @@ test('建单结果未知时显示人工核查说明且禁止重试', () => {
   const result = service().dispatchSummary({ shipmentStatus: ShipmentStatus.UNKNOWN, labels: [], dispatchJob: { status: ShipmentDispatchJobStatus.UNKNOWN, publicMessage: '请按系统订单号向渠道商核查，勿重复提交。' } }, false);
   assert.equal(result.message, '订单处理结果待确认，请勿重复下单并联系管理员核查');
   assert.equal(result.retryAllowed, false);
+});
+
+test('供应商明确拒绝时，失败订单展示原始业务原因', () => {
+  const order: any = { shipmentStatus: 'FAILED', labels: [], dispatchJob: { status: 'FAILED', reasonCode: 'SUPPLIER_REJECTED', publicMessage: '供应商报错：Maximum length exceeded shippingRef2', errorMessage: 'technical detail', updatedAt: new Date() } };
+  for (const admin of [true, false]) {
+    const result = service().dispatchSummary(order, admin);
+    assert.equal(result.status, 'FAILED');
+    assert.match(result.message, /shippingRef2/);
+  }
+});
+
+test('管理员接口日志分页固定当前订单，并只查询近 30 天', async () => {
+  const queries: any[] = [];
+  const db: any = { order: { findUnique: async () => ({ id: 'order1' }) }, connectorCallLog: { findMany: async (query: any) => { queries.push(query); return [{ id: 'log1' }]; }, count: async (query: any) => { queries.push(query); return 21; } } };
+  const orders = new OrdersService(db, {} as any, {} as any, {} as any);
+  const result = await orders.connectorLogsForAdmin('order1', 2, 20);
+  assert.equal(result.total, 21);
+  assert.equal(result.retentionDays, 30);
+  assert.equal(queries[0].skip, 20);
+  assert.ok(queries.every(query => query.where.orderId === 'order1'));
+  assert.ok(queries[0].where.createdAt.gte instanceof Date);
+  await assert.rejects(() => orders.connectorLogsForAdmin('order1', 1, 1000), /分页参数无效/);
 });
