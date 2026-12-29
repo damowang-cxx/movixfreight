@@ -30,7 +30,7 @@ export function prepareBillingConfirmation(detail: any): BillingConfirmation {
   if (reconciliation?.status !== 'PENDING_FINANCE_CONFIRMATION') throw new Error('账单当前处于非待确认状态，请刷新列表');
   if (order.currency !== reconciliation.currency) throw new Error('订单与对账币种不一致');
   if (detail.quoteError) throw new Error(detail.quoteError);
-  const final = detail.quote?.invoiceSettlementVersion === 1 ? detail.quote.total : reconciliation.recalculations?.[0]?.calculatedAmount ?? detail.quote?.total;
+  const final = [1, 2].includes(detail.quote?.invoiceSettlementVersion) ? detail.quote.total : reconciliation.recalculations?.[0]?.calculatedAmount ?? detail.quote?.total;
   if (final == null) throw new Error(detail.quoteError ?? '缺少有效重算应收，请先在详情中重算费用');
   const finalCents = cents(String(final));
   const prechargedCents = cents(String(reconciliation.prechargedAmount));

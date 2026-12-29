@@ -1,5 +1,6 @@
 import { baseFreightReview, invoiceSettlement } from './invoice-settlement';
 import { reconciliationChargeableWeight } from './reconciliation-weight';
+import { matchFedExPackages, type FedExBillPackage } from './fedex-package-matching';
 import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { ActualDataSource, CancellationRefundStatus, CustomerStatus, FeeStatus, MeasurementMethod, Prisma, ReconciliationStatus, ShipmentStatus, SupplierBillImportStatus, SupplierBillMatchStatus, WalletLedgerType } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -382,30 +383,49 @@ export class BillingService {
   }
 
   private async quoteReviewOrder(order: ReviewOrder, asOfDate: Date, boxes: Array<{ boxId: string; finalChargeableWeightKg: string }> = [], rawData?: unknown) {
+    const packages = ((rawData as any)?.packages ?? []) as FedExBillPackage[];
+    let matchedPackages = new Map<string, FedExBillPackage>();
+    if (this.isFedExLine(rawData) && packages.length) {
+      matchedPackages = matchFedExPackages(order.boxes, packages);
+      if (matchedPackages.size !== order.boxes.length) {
+        const call = await this.prisma.connectorCallLog.findFirst({ where: { orderId: order.id, driverCode: 'FEDEX_RELAY', operation: 'CREATE_SHIPMENT', status: 'SUCCESS' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { requestPayload: true, responsePayload: true } });
+        matchedPackages = matchFedExPackages(order.boxes, packages, call);
+      }
+      const missing = order.boxes.filter(box => !matchedPackages.has(box.id));
+      if (missing.length || packages.length !== order.boxes.length) throw new BadRequestException(`账单包裹无法匹配系统箱号：${missing.map(box => box.boxNo).join('、') || '箱数不一致'}。请核实逐箱运单号，不能按旧重量判断无超重`);
+    }
+    const billWeight = (box: ReviewOrder['boxes'][number]) => matchedPackages.get(box.id)?.chargeableWeightKg
+      ?? (this.isFedExLine(rawData) && order.boxes.length === 1 ? order.finalChargeableWeightKg?.toString() : undefined);
     let weights: string[];
     if (order.service.measurementMethod === MeasurementMethod.PER_BOX) {
       const supplied = new Map(boxes.map((box) => [box.boxId, box.finalChargeableWeightKg]));
       if (supplied.size !== boxes.length) throw new BadRequestException('同一个箱号只能填写一次');
       const allowedBoxIds = new Set(order.boxes.map((box) => box.id));
       if ([...supplied.keys()].some((boxId) => !allowedBoxIds.has(boxId))) throw new BadRequestException('存在不属于该订单的箱号，不能保存最终收费重');
-      const missing = order.boxes.filter((box) => !supplied.get(box.id) && !box.finalChargeableWeightKg);
+      for (const box of order.boxes) {
+        if (supplied.has(box.id) && billWeight(box) != null && !new Prisma.Decimal(supplied.get(box.id)!).eq(billWeight(box)!)) throw new BadRequestException(`${box.boxNo}已有账单收费重，请刷新后按账单重量重算`);
+      }
+      const missing = order.boxes.filter((box) => !supplied.get(box.id) && !billWeight(box) && !box.finalChargeableWeightKg);
       if (missing.length) throw new BadRequestException(`按箱计价必须填写每箱最终收费重，缺少箱号：${missing.map((box) => box.boxNo).join('、')}`);
-      weights = order.boxes.map((box) => supplied.get(box.id) ?? box.finalChargeableWeightKg!.toString());
+      weights = order.boxes.map((box) => new Prisma.Decimal(billWeight(box) ?? supplied.get(box.id) ?? box.finalChargeableWeightKg ?? 0).toString());
     } else {
       if (!order.finalChargeableWeightKg) throw new BadRequestException('按票计价必须先录入整票最终收费重');
       weights = [order.finalChargeableWeightKg.toString()];
     }
     if (!weights.length || weights.some((value) => new Prisma.Decimal(value).lte(0))) throw new BadRequestException('每个计费重量须大于 0 kg');
-    const packages = ((rawData as any)?.packages ?? []) as Array<{ trackingNumber: string; actualWeightKg?: string | null }>;
     const actualWeight = (box: ReviewOrder['boxes'][number]) => {
+      const matched = matchedPackages.get(box.id);
+      if (matched?.actualWeightKg != null) return matched.actualWeightKg;
       if (order.boxes.length === 1 && order.supplierActualWeightKg) return order.supplierActualWeightKg.toString();
-      const tracking = box.carrierTrackingNumber ?? box.label?.trackingNumber;
-      const matched = tracking ? packages.filter(item => item.trackingNumber === tracking) : [];
-      return matched.length === 1 && matched[0].actualWeightKg != null ? matched[0].actualWeightKg : box.weightKg.toString();
+      return box.weightKg.toString();
     };
     // Recalculation uses current configuration, dated at the original order timestamp.
     // The original order fee snapshots remain an audit record, not a pricing override.
-    const systemQuote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box, index) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: actualWeight(box), finalChargeableWeightKg: order.service.measurementMethod === MeasurementMethod.PER_BOX ? weights[index] : order.boxes.length === 1 ? weights[0] : box.finalChargeableWeightKg?.toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true, recalculateMeasurement: true });
+    // FedEx freight uses the carrier's rated weight; package-level surcharge
+    // measurements remain separate from shipment-level freight rounding.
+    const systemQuote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode, order.boxes.map((box, index) => ({ lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: actualWeight(box), trackingNumber: matchedPackages.get(box.id)?.trackingNumber,
+      finalChargeableWeightKg: order.service.measurementMethod === MeasurementMethod.PER_BOX ? weights[index] : order.boxes.length === 1 ? weights[0] : Prisma.Decimal.max(billWeight(box) ?? 0, box.finalChargeableWeightKg ?? 0).toString() })), { asOf: asOfDate, useProvidedChargeableWeights: true, recalculateMeasurement: true, ...(this.isFedExLine(rawData) ? { freightWeightBasis: 'SUPPLIER_BILL' as const } : {}) });
     const quote = invoiceSettlement(systemQuote, rawData);
     if (quote.currency !== order.currency) throw new ConflictException('重算币种与订单币种不同，请核对成本表');
     return { weights, quote };
@@ -634,6 +654,7 @@ export class BillingService {
         incomplete: true,
         message: breakdown.items.some((fee) => fee.category === 'UNKNOWN')
           ? '账单存在待分类费用，请核实原始费用名称后核对。'
+          : breakdown.hasMissingAmounts ? '账单附加费存在未列金额，费用汇总仅包含已列金额；缺金额的项目按系统命中成本回退，请会计核实。'
           : baseReview.anomaly ? baseReview.reason : '基础运费一致；客户燃油按系统设置，账单后补附加费在会计确认时结算。',
         components: [
           {

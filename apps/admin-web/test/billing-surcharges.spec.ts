@@ -35,3 +35,15 @@ test('未命中规则保留零成本及公式，账单后补与已包含偏远�
   assert.equal(unmatched[0].source, '规则未命中'); assert.equal(unmatched[0].price, '0.00'); assert.equal(unmatched[0].formula, '{weight} > 30');
   assert.deepEqual(billingSurchargeRows(null), []);
 });
+
+test('新会计口径区分系统成本、账单金额和客户结算，缺金额不冒充0', () => {
+  const rows = billingSurchargeRows({ surchargeItems: [
+    { code: 'AHS_WEIGHT', name: '超重', cost: '43.20', systemCost: '43.20', price: '10.80', source: 'INVOICE' },
+    { code: 'AHS_DIMENSION', name: '尺寸', cost: '10.50', systemCost: '10.50', price: '10.50', source: 'SYSTEM_COST' },
+  ] }, [
+    { category: 'SURCHARGE', code: 'AHS_WEIGHT', name: '超重', label: 'Weight', amount: '10.80' },
+    { category: 'SURCHARGE', code: 'AHS_DIMENSION', name: '尺寸', label: 'Dimension', amount: null },
+  ]);
+  assert.equal(rows[0].cost, '43.20'); assert.equal(rows[0].price, '10.80'); assert.equal(rows[0].difference, '-32.40'); assert.equal(rows[0].source, '按账单金额');
+  assert.equal(rows[1].supplier, null); assert.equal(rows[1].difference, null); assert.equal(rows[1].price, '10.50'); assert.equal(rows[1].source, '按系统成本');
+});

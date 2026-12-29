@@ -79,3 +79,18 @@ test('附加费按名称读取相邻金额，列位置变化仍可识别并记�
     { label: 'Buiten het afleveringsgebied Tier B', amount: '6.78', isTax: false, lineNo: 2, labelColumn: 'CW', amountColumn: 'CX', category: 'SURCHARGE', code: 'ODA_B', name: '偏远派送费（Tier B）' },
   ]);
 });
+
+test('附加费空金额保留为缺失并标记成本不完整，明确0保持0而非缺失', () => {
+  const source = XLSX.read(workbook(), { type: 'buffer' });
+  source.Sheets.Data.T1 = { t: 's', v: 'Air Waybill Charge Label' };
+  source.Sheets.Data.U1 = { t: 's', v: 'Air Waybill Charge Amount' };
+  source.Sheets.Data.T2 = { t: 's', v: "Add'l Handling-Weight" };
+  source.Sheets.Data['!ref'] = 'A1:U4';
+  source.Sheets.Data.M2.v = 15.10; source.Sheets.Data.C2.v = 15.10;
+  const row = readFedExInvoice(XLSX.write(source, { type: 'buffer', bookType: 'xlsx' })).rows[0]!;
+  assert.equal(row.matchIssue, undefined); assert.equal(row.supplierFinalCost, undefined);
+  assert.equal(row.rawData.supplierCostIncomplete, true); assert.equal(fedexFeeBreakdown(row.rawData)!.items.at(-1)!.amount, null);
+  source.Sheets.Data.U2 = { t: 'n', v: 0 }; source.Sheets.Data.M2.v = 12.10; source.Sheets.Data.C2.v = 12.10;
+  const zero = readFedExInvoice(XLSX.write(source, { type: 'buffer', bookType: 'xlsx' })).rows[0]!;
+  assert.equal(zero.supplierFinalCost, '10.00'); assert.equal(fedexFeeBreakdown(zero.rawData)!.items.at(-1)!.amount, '0.00');
+});

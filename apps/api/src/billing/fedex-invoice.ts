@@ -114,17 +114,19 @@ export function readFedExInvoice(buffer: Buffer): { currency: Currency; rows: Bi
         const value = String(main.row[column + 1] ?? '').trim();
         if (!label && !value) return [];
         if (!label) throw new Error('费用缺少名称');
-        const amount = money(value, label);
+        const amount = value ? money(value, label) : null;
+        if (amount == null && summarizeFedExFees([{ label, amount: null }]).items[0]?.category !== 'SURCHARGE') throw new Error(`${label}的金额缺失`);
         const isTax = taxLabel.test(label);
-        breakdownTotal = breakdownTotal.plus(amount);
-        if (isTax) tax = tax.plus(amount);
+        if (amount != null) breakdownTotal = breakdownTotal.plus(amount);
+        if (isTax && amount != null) tax = tax.plus(amount);
         return [{
-          label, amount: amount.toFixed(2), isTax, lineNo: main.lineNo,
+          label, amount: amount?.toFixed(2) ?? null, isTax, lineNo: main.lineNo,
           labelColumn: XLSX.utils.encode_col(column), amountColumn: XLSX.utils.encode_col(column + 1),
         }];
       });
       Object.assign(result.rawData, { grossAmount: gross.toFixed(2), taxAmount: tax.toFixed(2), fees });
-      if (!gross.eq(breakdownTotal)) throw new Error('费用明细合计与整票金额不一致');
+      if (!fees.some(fee => fee.amount == null) && !gross.eq(breakdownTotal)) throw new Error('费用明细合计与整票金额不一致');
+      if (fees.some(fee => fee.amount == null)) Object.assign(result.rawData, { supplierCostIncomplete: true, knownFeeTotal: breakdownTotal.toFixed(2) });
       const packageIds = new Set<string>();
       const packages = group.filter((entry) => entry !== main).map(({ row, lineNo }) => {
         const packageTrackingNumber = text(row, 'MPS Package Tracking ID');
@@ -138,7 +140,7 @@ export function readFedExInvoice(buffer: Buffer): { currency: Currency; rows: Bi
       });
       result.rawData.packages = packages;
       const breakdown = summarizeFedExFees(fees);
-      result.supplierFinalCost = breakdown.total;
+      result.supplierFinalCost = breakdown.hasMissingAmounts ? undefined : breakdown.total;
       const unclassified = breakdown.items.filter((fee) => fee.category === 'UNKNOWN');
       if (unclassified.length) result.matchIssue = `Excel 第 ${main.lineNo} 行存在待分类费用：${unclassified.map((fee) => fee.label).join('、')}`;
       grossTotal = grossTotal.plus(gross);

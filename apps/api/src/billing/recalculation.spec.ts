@@ -26,7 +26,7 @@ function fixture() {
   } as any);
   (pricing as any).resolveProfitVersion = async (_c: string, _s: string, _country: string, date: Date) => { assertDate(date, 'profit'); return { version: { versionNo: 'profit-current', id: 'p', scope: 'DEFAULT' }, row: { countryCode: 'ES', mode: 'FIXED_AMOUNT', value: d(profit) } }; };
   const order: any = { id: 'o', orderNo: 'ORD', createdAt, customerId: 'c', serviceId: 's', recipientCountryCode: 'ES', recipientPostcode: '28906', currency: 'EUR', shipmentStatus: 'GENERATED', feeStatus: 'RECONCILIATION_PENDING', finalChargeableWeightKg: d('26.2'), supplierActualWeightKg: d('13.8'), service: { measurementMethod: 'PER_BOX' }, feeLines: [{ snapshot: originalSnapshot }], boxes: [{ id: 'box', boxNo: 'BOX-1', weightKg: d('13.8'), lengthCm: d(65), widthCm: d(52), heightCm: d(39), finalChargeableWeightKg: d('26.2') }] };
-  const reconciliation: any = { id: 'r', orderId: 'o', order, status: 'PENDING_FINANCE_CONFIRMATION', sourceLine: { rawData: { source: 'fedex-xlsx', packages: [] } } };
+  const reconciliation: any = { id: 'r', orderId: 'o', order, status: 'PENDING_FINANCE_CONFIRMATION', sourceLine: { rawData: { source: 'fedex-xlsx', packages: [], fees: [] } } };
   const saved: any[] = [];
   const tx: any = {
     orderReconciliation: { findUniqueOrThrow: async () => reconciliation },
@@ -52,9 +52,10 @@ test('更新配置后重算覆盖进位、成本、利润、燃油、偏远及�
   assert.equal(after.quote.fuelFee, '9.00');
   assert.equal(after.quote.remoteFee, '5.00');
   assert.equal(after.quote.surchargeCost, '10.80');
-  assert.equal(after.quote.surchargePrice, '30.00');
+  assert.equal(after.quote.surchargePrice, '10.80');
+  assert.equal(after.quote.surchargeItems[0].systemPrice, '30.00');
   assert.equal(after.quote.supplierTotalCost, '95.00');
-  assert.equal(after.calculatedAmount, '137.20');
+  assert.equal(after.calculatedAmount, '118.00');
   assert.equal(f.saved.length, 2);
   assert.equal(f.saved[0].quoteSnapshot.weightFreight, '53.00');
   assert.equal(f.saved[1].quoteSnapshot.surchargeSnapshot.rules[0].cost, '10.80');
@@ -73,8 +74,21 @@ test('重算拒绝取消、退款、已确认和缺少每箱收费重的订单�
   f.order.feeStatus = 'RECONCILIATION_PENDING'; f.reconciliation.status = 'CONFIRMED';
   await assert.rejects(f.billing.recalculate('r', {}, 'finance'), /待会计确认/);
   f.reconciliation.status = 'PENDING_FINANCE_CONFIRMATION'; f.order.boxes[0].finalChargeableWeightKg = null;
+  f.order.finalChargeableWeightKg = null;
   await assert.rejects(f.billing.recalculate('r', {}, 'finance'), /缺少箱号/);
   assert.equal(f.saved.length, 0);
   const result = await f.billing.recalculate('r', { boxes: [{ boxId: 'box', finalChargeableWeightKg: '28' }] }, 'finance');
   assert.deepEqual(result.quote.calculatedChargeableWeightsKg, ['28.000']);
+});
+
+
+test('对账基础运费仅用账单收费重进位，原下单尺寸及实重更高也不改账单计价重量', async () => {
+  const f = fixture(); f.serviceConfig.volumetricDivisor = new Prisma.Decimal('2500');
+  f.order.boxes[0].weightKg = new Prisma.Decimal('50'); f.order.supplierActualWeightKg = new Prisma.Decimal('50');
+  f.order.boxes[0].finalChargeableWeightKg = new Prisma.Decimal('99');
+  const result = await f.billing.recalculate('r', {}, 'finance');
+  assert.deepEqual(result.quote.calculatedChargeableWeightsKg, ['26.500']);
+  assert.equal(result.quote.weightCalculation.basis, 'SUPPLIER_BILL');
+  assert.equal(result.quote.supplierBaseFreight, '53.00'); assert.equal(result.quote.customerBaseFreight, '54.00');
+  await assert.rejects(f.billing.recalculate('r', { boxes: [{ boxId: 'box', finalChargeableWeightKg: '99' }] }, 'finance'), /已有账单收费重/);
 });

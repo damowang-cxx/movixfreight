@@ -386,7 +386,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       delta: difference(component.difference, (value) => money(value, source?.currency)),
     })),
     {
-      key: 'cost', metric: fedex ? '账单未税费用汇总（供核实）' : '未税成本',
+      key: 'cost', metric: fedex ? feeBreakdown?.hasMissingAmounts ? '账单未税已列金额（待补全）' : '账单未税费用汇总（供核实）' : '未税成本',
       system: fedex ? '不参与基础运费异常判断' : detail.cost.incomplete ? '无法核对' : money(detail.cost.system, detail.cost.systemCurrency),
       supplier: money(detail.cost.supplier, source?.currency),
       delta: difference(detail.cost.difference, (value) => money(value, source?.currency)),
@@ -519,24 +519,26 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { title: source?.batch.supplier.name ?? '供应商', dataIndex: 'supplier', align: 'right' }, { title: '供应商 − 系统', dataIndex: 'delta', align: 'right' },
         ]} />
         <Typography.Paragraph className="billing-note" type="secondary">系统实重取下单录入值，系统收费重取重算计价重量。基础运费取重算后的成本表结果{quote?.costVersion ? `（${quote.costVersion}）` : ''}。异常仅比较账单折后基础运费与系统基础成本。系统燃油费为客户实际计收金额，客户应收按下方结算明细核实。</Typography.Paragraph>
-        {detail.cost.message && <Alert type={detail.cost.baseReview?.anomaly ? "warning" : "success"} showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
-        {quote?.weightCalculation?.basis === 'BILL_AND_CURRENT_SERVICE' && <Descriptions size="small" column={2} items={[
-          { key: 'method', label: '重算取重规则', children: quote.billingMethod === 'MAX_ACTUAL_OR_VOLUMETRIC' ? '实重、体积重取大，且不低于账单收费重' : '实重计费，且不低于账单收费重' },
+        {detail.cost.message && <Alert type={detail.cost.baseReview?.anomaly || feeBreakdown?.hasMissingAmounts ? "warning" : "success"} showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
+        {['BILL_AND_CURRENT_SERVICE', 'SUPPLIER_BILL'].includes(quote?.weightCalculation?.basis) && <Descriptions size="small" column={2} items={[
+          { key: 'method', label: '重算取重规则', children: quote.weightCalculation.basis === 'SUPPLIER_BILL' ? '账单收费重按成本表进位后计费；附加费逐箱检测' : quote.billingMethod === 'MAX_ACTUAL_OR_VOLUMETRIC' ? '实重、体积重取大，且不低于账单收费重' : '实重计费，且不低于账单收费重' },
           { key: 'actual', label: '本次每箱实重 kg', children: quote.weightCalculation.actualWeightsKg?.join(' / ') },
           { key: 'volume', label: '本次每箱体积重 kg', children: quote.weightCalculation.volumetricWeightsKg?.map((v: string) => Number(v).toFixed(3)).join(' / ') || '—' },
+          ...(quote.weightCalculation.supplierPackageChargeableWeightsKg?.some((v: string | null) => v != null) ? [{ key: 'package-billed', label: '每箱账单收费重 kg', children: quote.weightCalculation.supplierPackageChargeableWeightsKg.map((v: string | null) => v ?? '未提供').join(' / ') }] : []),
+          ...(quote.weightCalculation.surchargeChargeableWeightsKg?.length ? [{ key: 'package-surcharge', label: '附加费每箱检测收费重 kg', children: quote.weightCalculation.surchargeChargeableWeightsKg.join(' / ') }] : []),
           { key: 'calculated', label: '重算计价收费重 kg', children: quote.calculatedChargeableWeightsKg?.join(' + ') },
         ]} />}
         {quote?.weightRoundingStepKg && <Typography.Paragraph>
           成本表按 {quote.weightRoundingStepKg} kg 向上进位，系统重算使用收费重 {quote.calculatedChargeableWeightsKg?.join(' + ')} kg。
         </Typography.Paragraph>}
         {detail.quoteError && <Alert type="warning" showIcon message={detail.quoteError} />}
-        <Typography.Paragraph type="secondary">客户燃油费按系统设置计算；旺季等账单新增费用默认按账单金额补收，同类系统已计费项目不重复补收。</Typography.Paragraph>
+        <Typography.Paragraph type="secondary">{quote?.invoiceSettlementVersion === 1 ? '此票保留原出账口径：客户燃油按系统计算，同类系统附加费保留原客户报价；打回重审后按新对账口径重算。' : '客户燃油费按系统设置计算。附加费优先使用账单明确金额；账单未列金额时，使用系统命中规则的成本，不采用客户等级报价。明确为0的账单金额按0结算。'}</Typography.Paragraph>
         {(fedex || quote?.surchargeItems?.length > 0) && <Card size="small" title="附加费核对与结算明细" extra={fedex ? `账单附加费合计 ${money(feeBreakdown?.surcharges, source.currency)}` : undefined} style={{ marginBottom: 12 }}>
-          <Typography.Paragraph type="secondary">超重、尺寸检测采用可匹配的账单实重和重算收费重，缺失的尺寸或每箱实重沿用下单数据。成本差额为账单减系统成本；账单后补费用不作为系统检测成本，客户应收由会计确认。</Typography.Paragraph>
+          <Typography.Paragraph type="secondary">超重、尺寸检测采用可匹配的账单实重和重算收费重，缺失的尺寸或每箱实重沿用下单数据。成本差额为账单减系统成本；客户应收按账单金额优先、缺金额按系统成本结算，由会计确认。</Typography.Paragraph>
           <Table size="small" rowKey="code" pagination={false} scroll={{ x: 1150 }} locale={{ emptyText: '本票暂无附加费' }} dataSource={billingSurchargeRows(quote, feeBreakdown?.items)} columns={[
-            { title: '费用', width: 160, render: (_, item) => <>{item.name ?? surchargeLabels[item.code] ?? item.code}<div><Tag color={item.source === '账单后补' ? 'gold' : undefined}>{item.source}</Tag></div></> },
+            { title: '费用', width: 160, render: (_, item) => <>{item.name ?? surchargeLabels[item.code] ?? item.code}<div><Tag color={['账单后补', '按账单金额'].includes(item.source) ? 'gold' : undefined}>{item.source}</Tag></div></> },
             { title: '系统成本', dataIndex: 'cost', width: 110, align: 'right', render: (v) => money(v, order.currency) },
-            { title: '账单成本', dataIndex: 'supplier', width: 110, align: 'right', render: (v) => fedex ? money(v, source.currency) : '—' },
+            { title: '账单成本', dataIndex: 'supplier', width: 110, align: 'right', render: (v) => fedex ? v == null ? '未列金额' : money(v, source.currency) : '—' },
             { title: '成本差额', dataIndex: 'difference', width: 110, align: 'right', render: (v) => fedex ? difference(v, value => money(value, order.currency)) : '—' },
             { title: '客户应收', dataIndex: 'price', width: 110, align: 'right', render: (v, item) => item.source === '已包含偏远费' ? '已含偏远费' : money(v, order.currency) },
             { title: '检测依据', width: 240, render: (_, item) => <><div style={{ whiteSpace: 'pre-wrap' }}>{item.formula ?? '—'}</div>{item.matchedBoxes.length > 0 && <div>命中箱序号：{item.matchedBoxes.join('、')}</div>}{item.quantity != null && <div>数量：{item.quantity}</div>}</> },
@@ -583,13 +585,13 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     </Drawer>
     <Modal open={action === 'recalculate'} destroyOnClose title="按当前服务配置重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       {order && <Form key={order.id} layout="vertical" initialValues={{
-        boxes: order.boxes.map((box: any) => ({ boxId: box.id, finalChargeableWeightKg: box.finalChargeableWeightKg })),
+        boxes: order.boxes.map((box: any, index: number) => ({ boxId: box.id, finalChargeableWeightKg: quote?.weightCalculation?.supplierPackageChargeableWeightsKg?.[index] ?? box.finalChargeableWeightKg })),
       }} onFinish={submit}>
-        <Typography.Paragraph>计费时间固定为下单时间：{new Date(order.createdAt).toLocaleString('zh-CN', { hour12: false })}。按当前服务配置重新计算实重／体积重及进位，账单收费重作为下限；燃油费按下单时刻匹配。原始下单费用快照保留。</Typography.Paragraph>
+        <Typography.Paragraph>计费时间固定为下单时间：{new Date(order.createdAt).toLocaleString('zh-CN', { hour12: false })}。对账运费用账单收费重按成本表进位后计算，附加费逐箱检测；燃油费按下单时刻匹配。原始下单费用快照保留。</Typography.Paragraph>
         {order.service.measurementMethod === 'PER_BOX' ? <Form.List name="boxes">{(fields) => fields.map((field) => <div key={field.key}>
           <Form.Item name={[field.name, 'boxId']} hidden><Input /></Form.Item>
-          <Form.Item name={[field.name, 'finalChargeableWeightKg']} label={`${order.boxes[field.name]?.boxNo} · 账单收费重 kg（下限）`} rules={[{ required: true }, { pattern: /^\d+(\.\d{1,3})?$/, message: '请输入最多三位小数的重量' }]}><Input inputMode="decimal" /></Form.Item>
-        </div>)}</Form.List> : <Typography.Paragraph>账单整票收费重（下限）{weight(order.finalChargeableWeightKg)}</Typography.Paragraph>}
+          <Form.Item name={[field.name, 'finalChargeableWeightKg']} label={`${order.boxes[field.name]?.boxNo} · 账单收费重 kg`} rules={[{ required: true }, { pattern: /^\d+(\.\d{1,3})?$/, message: '请输入最多三位小数的重量' }]}><Input inputMode="decimal" readOnly={fedex && quote?.weightCalculation?.supplierPackageChargeableWeightsKg?.[field.name] != null} /></Form.Item>
+        </div>)}</Form.List> : <Typography.Paragraph>账单整票收费重{weight(order.finalChargeableWeightKg)}</Typography.Paragraph>}
         <Typography.Paragraph>按当前配置预计使用收费重：{quote?.calculatedChargeableWeightsKg?.join(' + ') ?? '待计算'} kg。</Typography.Paragraph>
         <Button type="primary" htmlType="submit" loading={busy}>保存重算结果</Button>
       </Form>}

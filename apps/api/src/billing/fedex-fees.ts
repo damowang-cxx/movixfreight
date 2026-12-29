@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 
-type Fee = { label: string; amount: string; isTax?: boolean; labelColumn?: string; amountColumn?: string; lineNo?: number };
+type Fee = { label: string; amount: string | null; isTax?: boolean; labelColumn?: string; amountColumn?: string; lineNo?: number };
 type Category = 'BASE' | 'FUEL' | 'SURCHARGE' | 'TAX' | 'UNKNOWN';
 type FeeMapping = { category: Category; name: string; code?: string };
 
@@ -52,9 +52,9 @@ export function summarizeFedExFees(fees: Fee[]) {
     const mapped: FeeMapping = fee.isTax === true || taxLabel.test(fee.label)
       ? { category: 'TAX' as const, name: '税额（仅留档）' }
       : names.get(normalized) ?? { category: 'UNKNOWN' as const, name: '待分类费用' };
-    const amount = new Prisma.Decimal(fee.amount);
-    totals[mapped.category] = totals[mapped.category].plus(amount);
-    return { ...fee, ...mapped, amount: amount.toFixed(2) };
+    const amount = fee.amount == null || fee.amount === '' ? null : new Prisma.Decimal(fee.amount);
+    if (amount != null) totals[mapped.category] = totals[mapped.category].plus(amount);
+    return { ...fee, ...mapped, amount: amount?.toFixed(2) ?? null };
   });
   return {
     baseFreight: totals.BASE.toFixed(2),
@@ -63,6 +63,7 @@ export function summarizeFedExFees(fees: Fee[]) {
     unclassified: totals.UNKNOWN.toFixed(2),
     total: totals.BASE.plus(totals.FUEL).plus(totals.SURCHARGE).plus(totals.UNKNOWN).toFixed(2),
     excludedTax: totals.TAX.toFixed(2),
+    hasMissingAmounts: items.some(item => item.amount == null),
     items,
   };
 }
@@ -70,6 +71,6 @@ export function summarizeFedExFees(fees: Fee[]) {
 export function fedexFeeBreakdown(rawData: unknown) {
   const data = rawData as { source?: string; fees?: Fee[] } | null;
   if (data?.source !== 'fedex-xlsx' || !Array.isArray(data.fees)) return null;
-  if (data.fees.some((fee) => !fee || typeof fee.label !== 'string' || !/^[+-]?\d+(\.\d{1,2})?$/.test(String(fee.amount)))) return null;
+  if (data.fees.some((fee) => !fee || typeof fee.label !== 'string' || (fee.amount != null && fee.amount !== '' && !/^[+-]?\d+(\.\d{1,2})?$/.test(String(fee.amount))))) return null;
   return summarizeFedExFees(data.fees);
 }

@@ -8,8 +8,8 @@ import { NEXTSLS_DPD_DRIVER, resolveNextslsDpdService } from '../connectors/next
 
 type ProfitRow = { countryCode: string; mode: ProfitMode; value: string };
 type ProfitVersionInput = { serviceId: string; versionNo: string; scope: ProfitScope; scopeTargetId?: string | null; sourceCostVersionId?: string | null; defaultMode?: ProfitMode; defaultValue?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo?: string | null; rows?: ProfitRow[] };
-export type QuoteBoxDimensions = { lengthCm: string; widthCm: string; heightCm: string; weightKg?: string; finalChargeableWeightKg?: string };
-export type QuoteOptions = { asOf?: Date; useProvidedChargeableWeights?: boolean; recalculateMeasurement?: boolean; surchargeSnapshot?: { rules: SurchargeRule[]; levelId?: string } };
+export type QuoteBoxDimensions = { lengthCm: string; widthCm: string; heightCm: string; weightKg?: string; finalChargeableWeightKg?: string; trackingNumber?: string };
+export type QuoteOptions = { asOf?: Date; useProvidedChargeableWeights?: boolean; recalculateMeasurement?: boolean; freightWeightBasis?: 'SUPPLIER_BILL'; surchargeSnapshot?: { rules: SurchargeRule[]; levelId?: string } };
 type CostTableInput = { supplierId: string; versionNo: string; countriesText: string; carrierServiceCode?: string; currency: 'EUR' | 'GBP'; status: PriceVersionStatus; effectiveFrom: string; effectiveTo: string; minWeightKg: string; maxWeightKg?: string; minBoxes: number; maxBoxes?: number; weightRoundingStepKg?: string | null };
 type GridRule = { minKg: string; maxKg?: string; billingUnit: CostBillingUnit };
 type PriceColumn = { countryCode: string; postcodeRuleType: CostPostcodeRuleType; postcodeRuleStart: string; postcodeRuleEnd?: string; minimumPerShipment: string; minimumPerBox: string; registrationFee: string; operationFeePerKg: string; prices: string[] };
@@ -86,7 +86,8 @@ export class PricingService {
     const now = options.asOf ?? new Date(); const destination = await this.resolveDestinationCountry(countryCode); const service = await this.prisma.service.findUnique({ where: { id: serviceId }, include: { supplier: { include: { carrier: { include: { fuelSurcharges: { where: { effectiveFrom: { lte: now }, effectiveTo: { gte: now } } } } } } }, remoteAreaTemplate: { include: { rules: true } } } }); if (!service?.enabled || !service.supplier.enabled || !service.supplier.carrier.enabled) throw new NotFoundException('可用服务不存在');
     const volumesM3 = boxes.map((box) => calculateVolumeM3(box.lengthCm, box.widthCm, box.heightCm));
     let measuredWeightsKg = chargeableWeightsKg;
-    if (options.recalculateMeasurement) {
+    if (options.freightWeightBasis === 'SUPPLIER_BILL' && (!options.useProvidedChargeableWeights || !chargeableWeightsKg.length || chargeableWeightsKg.some(value => !new Prisma.Decimal(value).isFinite() || new Prisma.Decimal(value).lte(0)))) throw new BadRequestException('账单收费重必须有效且大于0');
+    if (options.recalculateMeasurement && options.freightWeightBasis !== 'SUPPLIER_BILL') {
       if (!boxes.length || boxes.some(box => box.weightKg == null)) throw new BadRequestException('重算取重需要每箱实重和尺寸');
       const actual = boxes.map(box => new Prisma.Decimal(box.weightKg!));
       if (service.measurementMethod === 'PER_SHIPMENT' && chargeableWeightsKg.length === 1) {
@@ -98,7 +99,7 @@ export class PricingService {
     }
     let unroundedWeightsKg = measuredWeightsKg;
     let quotedWeightsKg = measuredWeightsKg;
-    if (service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && (!options.useProvidedChargeableWeights || options.recalculateMeasurement)) {
+    if (service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC && options.freightWeightBasis !== 'SUPPLIER_BILL' && (!options.useProvidedChargeableWeights || options.recalculateMeasurement)) {
       const divisor = service.volumetricDivisor;
       if (!divisor || divisor.lte(0) || !volumesM3.length) throw new NotFoundException('该服务缺少有效计抛系数或箱子尺寸');
       const volumetricWeights = boxes.map((box) => new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm).div(divisor));
@@ -135,27 +136,29 @@ export class PricingService {
       levelId = levels[0]?.customerLevelId;
     }
     let surchargeItems: ReturnType<typeof calculateSurcharges> = [];
+    let surchargeVariables: Variables[] = [];
     try {
       if (rules.some(rule => rule.enabled)) {
         if (!boxes.length || boxes.some(box => box.weightKg == null)) throw new Error('附加费检测需要每箱实重和长宽高');
-        const variables: Variables[] = boxes.map((box, index) => {
+        surchargeVariables = boxes.map((box, index) => {
           const volume = new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm);
           const volumetric = service.volumetricDivisor?.gt(0) ? volume.div(service.volumetricDivisor) : new Prisma.Decimal(0);
           if (!service.volumetricDivisor?.gt(0) && rules.some(rule => /\{volume\}/.test(rule.formula))) throw new Error('材积重公式需要设置服务计抛系数');
           const measuredBox = service.billingMethod === BillingMethod.MAX_ACTUAL_OR_VOLUMETRIC ? Prisma.Decimal.max(box.weightKg!, volumetric) : new Prisma.Decimal(box.weightKg!);
           let chargeable = service.measurementMethod === 'PER_BOX' ? quotedWeightsKg[index]
+            : options.freightWeightBasis === 'SUPPLIER_BILL' && box.finalChargeableWeightKg != null && new Prisma.Decimal(box.finalChargeableWeightKg).gt(0) ? box.finalChargeableWeightKg
             : options.recalculateMeasurement ? Prisma.Decimal.max(measuredBox, box.finalChargeableWeightKg ?? 0).toString()
             : options.useProvidedChargeableWeights && box.finalChargeableWeightKg != null ? box.finalChargeableWeightKg : measuredBox.toString();
           if (weightRoundingStepKg) chargeable = roundChargeableWeightKg(chargeable, weightRoundingStepKg);
           return { weight: box.weightKg!, length: box.lengthCm, width: box.widthCm, height: box.heightCm, actual_volume: volume.div(1000000).toString(), volume: volumetric.toString(), chargeable_weight: chargeable };
         });
-        surchargeItems = calculateSurcharges(rules, variables, levelId);
+        surchargeItems = calculateSurcharges(rules, surchargeVariables, levelId);
       }
     } catch (error) { throw new BadRequestException(`附加费计算失败：${(error as Error).message}`); }
     const surchargeCost = surchargeItems.reduce((sum, item) => sum.plus(item.cost), new Prisma.Decimal(0)).toFixed(2);
     const surchargePrice = surchargeItems.reduce((sum, item) => sum.plus(item.price), new Prisma.Decimal(0)).toFixed(2);
     const activeFuelSurcharges = service.supplier.carrier.fuelSurcharges; if (activeFuelSurcharges.length > 1) throw new ConflictException(`尾程渠道 ${service.supplier.carrier.name} 存在多个有效燃油费率，请先修正燃油费时间区间`); const activeFuelSurcharge = activeFuelSurcharges[0]; const normalizedPostcode = this.normalizePostcode(postcode); const remoteMatched = Boolean(service.remoteFeeEnabled && service.remoteAreaTemplate && normalizedPostcode && service.remoteAreaTemplate.rules.some((rule) => rule.countryCode === destination && (rule.ruleType === 'EXACT' ? normalizedPostcode === this.normalizePostcode(rule.ruleValue) : normalizedPostcode.startsWith(this.normalizePostcode(rule.ruleValue))))); const customerQuote = calculateCustomerQuote(supplier.supplierBaseFreight, { mode: profitRow.mode === ProfitMode.PERCENT_OF_COST ? 'PERCENT_OF_COST' : 'FIXED_AMOUNT', value: profitRow.value.toString() } satisfies ProfitRule, { fuelPercent: activeFuelSurcharge?.percent.toString(), remoteFee: remoteMatched ? service.remoteFeeAmount?.toString() : undefined }); const total = new Prisma.Decimal(customerQuote.total).plus(supplier.registrationFee).plus(supplier.operationFee).plus(surchargePrice).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2);
-    return { weightCalculation: { basis: options.recalculateMeasurement ? 'BILL_AND_CURRENT_SERVICE' : 'ORDER', actualWeightsKg: boxes.map(box => box.weightKg ?? null), volumetricWeightsKg: service.volumetricDivisor?.gt(0) ? boxes.map(box => new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm).div(service.volumetricDivisor!).toString()) : [], supplierChargeableWeightsKg: options.useProvidedChargeableWeights ? chargeableWeightsKg : null, volumetricDivisor: service.volumetricDivisor?.toString() ?? null }, carrierServiceCode: selectedService?.serviceCode ?? null, postcodeRuleVersion: selectedService?.ruleVersion ?? null, postcodeMatchedRule: selectedService?.matchedRule ?? null, currency: table.currency, countryCode: destination, postcode, billingMethod: service.billingMethod, totalVolumeM3: volumesM3.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)).toDecimalPlaces(6).toFixed(6), unroundedChargeableWeightsKg: unroundedWeightsKg, weightRoundingStepKg, calculatedChargeableWeightsKg: quotedWeightsKg, costVersion: table.versionNo, priceColumn: { countryCode: rate.countryCode, postcodeRuleType: rate.postcodeRuleType, postcodeRuleStart: rate.postcodeRuleStart, postcodeRuleEnd: rate.postcodeRuleEnd }, profitVersion: profitVersion.versionNo, profitVersionId: profitVersion.id, profitScope: profitVersion.scope, profitScopeTargetId: profitVersion.scopeTargetId, profitRule: { countryCode: profitRow.countryCode, mode: profitRow.mode, value: profitRow.value.toString() }, remoteMatched, remoteTemplateCode: remoteMatched ? service.remoteAreaTemplate?.code : undefined, fuelSurcharge: activeFuelSurcharge ? { percent: activeFuelSurcharge.percent.toString(), effectiveFrom: activeFuelSurcharge.effectiveFrom, effectiveTo: activeFuelSurcharge.effectiveTo } : null, ...supplier, ...customerQuote, surchargeItems, surchargeCost, surchargePrice, surchargeSnapshot: { rules, levelId }, supplierTotalCost: new Prisma.Decimal(supplier.supplierTotalCost).plus(surchargeCost).toFixed(2), total };
+    return { weightCalculation: { basis: options.freightWeightBasis === 'SUPPLIER_BILL' ? 'SUPPLIER_BILL' : options.recalculateMeasurement ? 'BILL_AND_CURRENT_SERVICE' : 'ORDER', actualWeightsKg: boxes.map(box => box.weightKg ?? null), packageTrackingNumbers: boxes.map(box => box.trackingNumber ?? null), supplierPackageChargeableWeightsKg: boxes.map(box => box.finalChargeableWeightKg ?? null), surchargeChargeableWeightsKg: surchargeVariables.map(value => value.chargeable_weight), volumetricWeightsKg: service.volumetricDivisor?.gt(0) ? boxes.map(box => new Prisma.Decimal(box.lengthCm).mul(box.widthCm).mul(box.heightCm).div(service.volumetricDivisor!).toString()) : [], supplierChargeableWeightsKg: options.useProvidedChargeableWeights ? chargeableWeightsKg : null, volumetricDivisor: service.volumetricDivisor?.toString() ?? null }, carrierServiceCode: selectedService?.serviceCode ?? null, postcodeRuleVersion: selectedService?.ruleVersion ?? null, postcodeMatchedRule: selectedService?.matchedRule ?? null, currency: table.currency, countryCode: destination, postcode, billingMethod: service.billingMethod, totalVolumeM3: volumesM3.reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0)).toDecimalPlaces(6).toFixed(6), unroundedChargeableWeightsKg: unroundedWeightsKg, weightRoundingStepKg, calculatedChargeableWeightsKg: quotedWeightsKg, costVersion: table.versionNo, priceColumn: { countryCode: rate.countryCode, postcodeRuleType: rate.postcodeRuleType, postcodeRuleStart: rate.postcodeRuleStart, postcodeRuleEnd: rate.postcodeRuleEnd }, profitVersion: profitVersion.versionNo, profitVersionId: profitVersion.id, profitScope: profitVersion.scope, profitScopeTargetId: profitVersion.scopeTargetId, profitRule: { countryCode: profitRow.countryCode, mode: profitRow.mode, value: profitRow.value.toString() }, remoteMatched, remoteTemplateCode: remoteMatched ? service.remoteAreaTemplate?.code : undefined, fuelSurcharge: activeFuelSurcharge ? { percent: activeFuelSurcharge.percent.toString(), effectiveFrom: activeFuelSurcharge.effectiveFrom, effectiveTo: activeFuelSurcharge.effectiveTo } : null, ...supplier, ...customerQuote, surchargeItems, surchargeCost, surchargePrice, surchargeSnapshot: { rules, levelId }, supplierTotalCost: new Prisma.Decimal(supplier.supplierTotalCost).plus(surchargeCost).toFixed(2), total };
   }
 
   async quoteForCustomerUse(customerId: string, serviceId: string, countryCode: string, chargeableWeightsKg: string[], postcode?: string, boxes: QuoteBoxDimensions[] = []) {

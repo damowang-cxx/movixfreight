@@ -22,12 +22,33 @@ test('仅基础运费判断异常；旺季后补按账单补收，燃油仍为�
   assert.equal(invoiceSettlement(result, raw).total, '17.46');
 });
 
-test('已计入客户报价的同类超重费不重复收，保留客户等级价；账单同类费用聚合', () => {
+test('账单同类费用优先替换客户等级报价，按费用类型聚合且不重复计收', () => {
   const bill = { source: 'fedex-xlsx', fees: [{ label: "Add'l Handling-Weight", amount: '10.80' }, { label: 'Demand Surcharge', amount: '3.00' }, { label: 'Demand Surcharge', amount: '2.40' }] };
   const result = invoiceSettlement({ ...quote, total: '42.06', surchargePrice: '30.00', surchargeItems: [{ code: 'AHS_WEIGHT', price: '30.00', cost: '10.80' }] }, bill);
-  assert.equal(result.total, '47.46'); assert.equal(result.surchargePrice, '35.40');
-  assert.equal(result.surchargeItems.length, 2); assert.equal(result.invoiceSurchargeItems[0].source, 'SYSTEM');
+  assert.equal(result.total, '28.26'); assert.equal(result.surchargePrice, '16.20');
+  assert.equal(result.surchargeItems.length, 2); assert.equal(result.invoiceSurchargeItems[0].source, 'INVOICE');
+  assert.equal(result.surchargeItems[0].systemPrice, '30.00'); assert.equal(result.surchargeItems[0].price, '10.80');
+  assert.equal(invoiceSettlement(result, bill).total, result.total);
   assert.throws(() => invoiceSettlement(quote, { source: 'fedex-xlsx', fees: [{ label: 'Unclassified charge', amount: '10' }] }), /待分类/);
+});
+
+test('附加费缺金额按命中系统成本，明确0不回退，缺少可用成本或部分金额缺失必须核实', () => {
+  const priced = { ...quote, total: '42.06', surchargePrice: '30.00', surchargeItems: [{ code: 'AHS_WEIGHT', name: '超重', price: '30.00', cost: '10.80' }] };
+  const absent = invoiceSettlement(priced, { source: 'fedex-xlsx', fees: [] });
+  assert.equal(absent.total, '22.86'); assert.equal(absent.surchargeItems[0].price, '10.80'); assert.equal(absent.surchargeItems[0].source, 'SYSTEM_COST');
+  const missing = invoiceSettlement(priced, { source: 'fedex-xlsx', fees: [{ label: "Add'l Handling-Weight", amount: null }] });
+  assert.equal(missing.total, '22.86'); assert.equal(missing.invoiceSurchargeItems[0].supplierAmount, null);
+  const zero = invoiceSettlement(priced, { source: 'fedex-xlsx', fees: [{ label: "Add'l Handling-Weight", amount: '0.00' }] });
+  assert.equal(zero.total, '12.06'); assert.equal(zero.surchargeItems[0].price, '0.00'); assert.equal(zero.surchargeItems[0].source, 'INVOICE');
+  assert.throws(() => invoiceSettlement(quote, { source: 'fedex-xlsx', fees: [{ label: 'Demand Surcharge', amount: null }] }), /无可用系统成本/);
+  assert.throws(() => invoiceSettlement(priced, { source: 'fedex-xlsx', fees: [{ label: "Add'l Handling-Weight", amount: '3.00' }, { label: "Add'l Handling-Weight", amount: null }] }), /同时存在已列和缺失金额/);
+});
+
+test('偏远账单金额替换系统偏远费且仅替换一次，燃油保持系统金额', () => {
+  const priced = { ...quote, total: '17.06', remoteFee: '5.00' };
+  const result = invoiceSettlement(priced, { source: 'fedex-xlsx', fees: [{ label: 'Out of Delivery Area Tier B', amount: '8.00' }, { label: 'Brandstoftoeslag', amount: '999.00' }] });
+  assert.equal(result.total, '20.06'); assert.equal(result.remoteFee, '0.00'); assert.equal(result.fuelFee, '3.07'); assert.equal(result.surchargeItems[0].price, '8.00');
+  assert.equal(invoiceSettlement(result, { source: 'fedex-xlsx', fees: [{ label: 'Out of Delivery Area Tier B', amount: '8.00' }] }).total, '20.06');
 });
 
 function confirmationFixture(baseCost = '8.99') {

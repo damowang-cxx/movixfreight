@@ -44,6 +44,8 @@ test('后补费用结算优先采用最新预览，异常标识与确认金额�
   const clean = prepareBillingConfirmation(value);
   assert.equal(clean.finalReceivableAmount, '17.46'); assert.equal(clean.differenceAmount, '5.40');
   assert.equal(clean.expectedCalculatedAmount, '17.46'); assert.equal(clean.baseCostAnomaly, false);
+  value.quote.invoiceSettlementVersion = 2; value.quote.total = '22.86';
+  assert.equal(prepareBillingConfirmation(value).finalReceivableAmount, '22.86');
   value.cost.baseReview = { anomaly: true, reason: '基础运费不一致' };
   assert.equal(prepareBillingConfirmation(value).baseCostAnomaly, true);
   value.quoteError = '缺少报价规则';
