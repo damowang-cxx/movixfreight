@@ -6,7 +6,7 @@ import { reconciliationChargeableWeight } from './reconciliation-weight';
 
 export type CustomerBillFilter = { customerId?: string; startDate?: string; endDate?: string; dateField?: 'ORDER' | 'CONFIRMED'; timeZone?: 'Asia/Shanghai' | 'Europe/Amsterdam' };
 
-function dayStart(day: string, timeZone: string) {
+export function dayStart(day: string, timeZone: string) {
   const parsed = new Date(`${day}T00:00:00Z`);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) throw new BadRequestException('日期无效');
   const target = Date.parse(`${day}T00:00:00Z`);
@@ -38,7 +38,7 @@ export function customerBillWhere(filter: CustomerBillFilter): Prisma.OrderRecon
 }
 
 const d = (value: any) => new Prisma.Decimal(value ?? 0);
-function timestamp(value: any, timeZone: string) {
+export function timestamp(value: Date | string | null | undefined, timeZone: string) {
   if (!value) return '';
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(value)).map(p => [p.type, p.value]));
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;

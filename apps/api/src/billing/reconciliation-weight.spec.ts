@@ -14,7 +14,7 @@ test('收费重采用实际计价重量汇总，包含逐箱进位，缺失或�
 test('详情和列表统一返回重算 27kg，保留原预估13.75与账单26.2；失败时不回退旧值', async () => {
   const d = (v: string) => new Prisma.Decimal(v);
   const quote = { currency: 'EUR', supplierBaseFreight: '8.99', fuelFee: '3.25', calculatedChargeableWeightsKg: ['27.000'] };
-  const row: any = { id: 'order', createdAt: new Date(), estimatedChargeableKg: d('13.75'), finalChargeableWeightKg: d('26.2'),
+  const row: any = { id: 'order', createdAt: new Date(), prechargedAmount: d('12.24'), estimatedChargeableKg: d('13.75'), finalChargeableWeightKg: d('26.2'),
     reconciliation: { id: 'r', status: 'PENDING_FINANCE_CONFIRMATION', sourceLine: { currency: 'EUR', rawData: { source: 'fedex-xlsx', fees: [{ label: 'Transportkosten', amount: '8.99' }, { label: 'Brandstoftoeslag', amount: '3.07' }] } },
       recalculations: [{ quoteSnapshot: { ...quote, calculatedChargeableWeightsKg: ['13.750'] } }] } };
   const service = new BillingService({ order: { findFirst: async () => row, findMany: async () => [row] } } as any, {} as any, {} as any);

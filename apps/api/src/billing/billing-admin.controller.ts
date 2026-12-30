@@ -54,6 +54,11 @@ class CustomerBillExportDto {
   @IsOptional() @IsEnum(['Asia/Shanghai', 'Europe/Amsterdam']) timeZone?: 'Asia/Shanghai' | 'Europe/Amsterdam';
 }
 
+class WeeklyPrechargeExportDto {
+  @IsString() @Matches(/\S/) customerId!: string;
+  @IsEnum(Currency) currency!: Currency;
+}
+
 @RequireAdminRoles(AdminRole.SUPER_ADMIN, AdminRole.FINANCE)
 @Controller('admin/v1/billing')
 export class BillingAdminController {
@@ -64,6 +69,16 @@ export class BillingAdminController {
     const file = await this.billing.exportCustomerBill(filter);
     response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     response.setHeader('Content-Disposition', `attachment; filename="customer-bill.xlsx"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);
+    response.setHeader('Cache-Control', 'no-store');
+    response.send(file.content);
+  }
+
+  @Get('weekly-precharges/export')
+  async exportWeeklyPrecharge(@Query() filter: WeeklyPrechargeExportDto, @Res() response: Response) {
+    const file = await this.billing.exportWeeklyPrecharge(filter);
+    response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('Content-Disposition', `attachment; filename="weekly-precharge.xlsx"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);
+    response.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
     response.setHeader('Cache-Control', 'no-store');
     response.send(file.content);
   }

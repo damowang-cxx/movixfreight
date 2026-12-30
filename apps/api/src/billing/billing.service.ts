@@ -10,6 +10,9 @@ import { PricingService } from '../pricing/pricing.service';
 import { readFedExInvoice } from './fedex-invoice';
 import { fedexFeeBreakdown } from './fedex-fees';
 import { buildCustomerBill, customerBillWhere, type CustomerBillFilter } from './customer-bill-export';
+import { orderPrechargeFeeSelect, orderPrechargeFeeWhere } from './order-precharge-breakdown';
+import { reconciliationCharges } from './reconciliation-charges';
+import { buildWeeklyPrecharge, previousShanghaiWeek, weeklyPrechargeSelect, weeklyPrechargeWhere, type WeeklyPrechargeFilter } from './weekly-precharge-export';
 
 type ImportedRow = {
   lineNo: number;
@@ -69,6 +72,18 @@ export class BillingService {
     const countries = await this.prisma.country.findMany({ select: { code: true, chineseName: true } });
     return buildCustomerBill(records, new Map(countries.map(country => [country.code, country.chineseName])), filter);
   }
+
+  async exportWeeklyPrecharge(filter: WeeklyPrechargeFilter) {
+    const week = previousShanghaiWeek();
+    const [first, ...remaining] = await this.prisma.order.findMany({
+      where: weeklyPrechargeWhere(filter, week),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: weeklyPrechargeSelect,
+    });
+    if (!first) throw new BadRequestException('该客户上周没有符合条件的该币种运单');
+    return buildWeeklyPrecharge([first, ...remaining], week);
+  }
+
   constructor(private readonly prisma: PrismaService, private readonly balanceAlerts: BalanceAlertsService, private readonly pricing: PricingService) {}
 
   listSupplierConnections() {
@@ -300,7 +315,11 @@ export class BillingService {
       where: { id: orderId, ...activeOrder },
       select: {
         ...reviewOrderSelect,
-        feeLines: { where: { feeType: 'RECONCILIATION_REOPEN' }, orderBy: { createdAt: 'desc' }, take: 10, select: { id: true, createdAt: true, snapshot: true } },
+        feeLines: {
+          where: { OR: [orderPrechargeFeeWhere, { feeType: 'FINAL_RECEIVABLE', isFinal: true }, { feeType: 'RECONCILIATION_REOPEN' }] },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { ...orderPrechargeFeeSelect, id: true, createdAt: true, isFinal: true },
+        },
         reconciliation: {
           include: {
             sourceLine: { include: { batch: { select: { id: true, originalFilename: true, currency: true, supplier: { select: { name: true } } } } } },
@@ -310,8 +329,13 @@ export class BillingService {
       },
     });
     if (!order) throw new NotFoundException('有效订单不存在');
-    const { reconciliation, feeLines, ...detail } = order;
-    let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
+    const { reconciliation, feeLines = [], ...detail } = order;
+    const confirmed = feeLines.find(line => line.feeType === 'FINAL_RECEIVABLE' && line.isFinal)?.snapshot as {
+      reconciliationId?: string; quoteSnapshot?: Prisma.JsonValue;
+    } | null | undefined;
+    let quote: unknown = reconciliation?.status === ReconciliationStatus.CONFIRMED && confirmed?.reconciliationId === reconciliation.id
+      ? confirmed?.quoteSnapshot ?? reconciliation.recalculations[0]?.quoteSnapshot
+      : reconciliation?.recalculations[0]?.quoteSnapshot;
     let quoteError: string | undefined;
     if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
       try {
@@ -321,8 +345,12 @@ export class BillingService {
         quote = null; quoteError = error.message;
       }
     }
+    const reopenHistory = feeLines.filter(line => line.feeType === 'RECONCILIATION_REOPEN').slice(0, 10)
+      .map(({ id, createdAt, snapshot }) => ({ id, createdAt, snapshot }));
+    const prechargeFees = feeLines.filter(line => orderPrechargeFeeWhere.feeType.in.includes(line.feeType) && !line.isFinal);
     return {
-      order: detail, reconciliation, quote, quoteError, reopenHistory: feeLines ?? [],
+      order: detail, reconciliation, quote, quoteError, reopenHistory,
+      charges: reconciliationCharges({ ...detail, feeLines: prechargeFees }, quote, reconciliation),
       systemChargeableWeightKg: reconciliationChargeableWeight(quote),
       supplierFeeBreakdown: fedexFeeBreakdown(reconciliation?.sourceLine.rawData),
       cost: this.compareSupplierCost(reconciliation?.sourceLine, quote),
@@ -654,8 +682,8 @@ export class BillingService {
         incomplete: true,
         message: breakdown.items.some((fee) => fee.category === 'UNKNOWN')
           ? '账单存在待分类费用，请核实原始费用名称后核对。'
-          : breakdown.hasMissingAmounts ? '账单附加费存在未列金额，费用汇总仅包含已列金额；缺金额的项目按系统命中成本回退，请会计核实。'
-          : baseReview.anomaly ? baseReview.reason : '基础运费一致；客户燃油按系统设置，账单后补附加费在会计确认时结算。',
+          : breakdown.hasMissingAmounts ? '账单附加费存在未列金额，请会计核实。'
+          : baseReview.anomaly ? baseReview.reason : '基础运费一致。',
         components: [
           {
             key: 'BASE', label: '基础运费（折后）', supplier: breakdown.baseFreight, system: base,

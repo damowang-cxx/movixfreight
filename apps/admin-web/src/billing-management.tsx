@@ -1,8 +1,9 @@
 import { surchargeLabels } from './surcharge-management';
 import { billingSurchargeRows } from './billing-surcharges';
-import { ExclamationCircleFilled } from '@ant-design/icons';
+import { CheckCircleFilled, DownOutlined, DownloadOutlined, ExclamationCircleFilled, RightOutlined } from '@ant-design/icons';
+import { ReconciliationSummary } from './reconciliation-summary';
 import { useState } from 'react';
-import { Alert, Button, Card, Checkbox, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
+import { Alert, Button, Card, Checkbox, Collapse, Descriptions, Divider, Drawer, Form, Grid, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
 import { errorText } from './error-dialog';
 import { prepareBillingConfirmation, summarizeBillingConfirmations, recalculateBillingOrdersSequentially, type BillingConfirmation, type BillingRecalculationItem } from './billing-batch';
 
@@ -63,6 +64,38 @@ function weightDifference(actual?: string | null, estimated?: string | null) {
 function difference(value: string | number | null | undefined, label: (value: string | number) => string) {
   if (value == null) return '—';
   return <Typography.Text type={Number(value) === 0 ? 'secondary' : 'warning'}>{Number(value) > 0 ? '+' : ''}{label(value)}</Typography.Text>;
+}
+
+function costDelta(item: { costComparisonIncomplete?: boolean; costDifference?: string | null; currency?: string }) {
+  return item.costComparisonIncomplete ? <Typography.Text type="warning">无法核对</Typography.Text>
+    : difference(item.costDifference, value => money(value, item.currency));
+}
+
+function orderTimestamp(value?: string) {
+  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
+}
+
+type SurchargeRow = ReturnType<typeof billingSurchargeRows>[number];
+
+function SurchargeEvidence({ item, currency }: { item: SurchargeRow; currency: string }) {
+  return <div className="surcharge-evidence">
+    <div>
+      <strong>检测依据</strong>
+      <div className="surcharge-formula">{item.formula ?? '—'}</div>
+      {item.matchedBoxes.length > 0 && <div>命中箱序号　{item.matchedBoxes.join('、')}</div>}
+      {item.quantity != null && <div>数量　{item.quantity}</div>}
+    </div>
+    <div>
+      <strong>账单原始名称 / Excel 来源</strong>
+      {item.bill.length ? item.bill.map((fee, index) => <div key={index}>
+        <div>{fee.label} · {fee.amount == null ? '未列金额' : money(fee.amount, currency)}</div>
+        <Typography.Text type="secondary">
+          {fee.lineNo != null && <>第 {fee.lineNo} 行　</>}
+          {[fee.labelColumn, fee.amountColumn].filter(Boolean).map(column => `${column}${fee.lineNo ?? ''}`).join(' / ')}
+        </Typography.Text>
+      </div>) : '—'}
+    </div>
+  </div>;
 }
 
 export function SupplierBillsManagement({ data, request, refresh }: BillingContext) {
@@ -229,6 +262,7 @@ export function SupplierBillsManagement({ data, request, refresh }: BillingConte
 }
 
 export function ReconciliationManagement({ data, request, refresh }: BillingContext) {
+  const { sm } = Grid.useBreakpoint();
   const [detail, setDetail] = useState<any>(null);
   const [opening, setOpening] = useState('');
   const [busy, setBusy] = useState(false);
@@ -254,6 +288,11 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const fedex = raw?.source === 'fedex-xlsx';
   const feeBreakdown = detail?.supplierFeeBreakdown;
   const quote = detail?.quote;
+  const surchargeRows = billingSurchargeRows(quote, feeBreakdown?.items);
+  const weightCalculation = quote?.weightCalculation;
+  const hasWeightDetail = ['BILL_AND_CURRENT_SERVICE', 'SUPPLIER_BILL'].includes(weightCalculation?.basis);
+  const costWarning = detail?.cost?.baseReview?.anomaly || feeBreakdown?.hasMissingAmounts
+    || feeBreakdown?.items.some((item: any) => item.category === 'UNKNOWN');
   const pending = reconciliation?.status === 'PENDING_FINANCE_CONFIRMATION';
   const confirmationDifference = /^\d+(\.\d{1,2})?$/.test(finalReceivable ?? '')
     ? (Math.round(Number(finalReceivable) * 100) - Math.round(Number(order?.prechargedAmount ?? 0) * 100)) / 100 : null;
@@ -381,7 +420,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     { key: 'actual', metric: '实重', system: weight(declaredActual), supplier: weight(order.supplierActualWeightKg), delta: difference(weightDifference(order.supplierActualWeightKg, declaredActual), weight) },
     { key: 'chargeable', metric: '收费重（系统重算）', system: detail.systemChargeableWeightKg == null ? '暂无有效重算' : weight(detail.systemChargeableWeightKg), supplier: weight(order.finalChargeableWeightKg), delta: difference(weightDifference(order.finalChargeableWeightKg, detail.systemChargeableWeightKg), weight) },
     ...(detail.cost.components ?? []).map((component: any) => ({
-      key: component.key, metric: component.label, system: component.system == null ? (component.key === 'SURCHARGE' ? '见客户附加费明细' : '无法核对') : money(component.system, detail.cost.systemCurrency),
+      key: component.key, metric: component.label, system: component.system == null ? (component.key === 'SURCHARGE' ? (surchargeRows.length ? '见附加费明细' : '—') : '无法核对') : money(component.system, detail.cost.systemCurrency),
       supplier: money(component.supplier, source?.currency),
       delta: difference(component.difference, (value) => money(value, source?.currency)),
     })),
@@ -395,28 +434,30 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
 
   return <section className="workspace-panel">
     {noticeHolder}
-    <Typography.Title level={2}>订单对账</Typography.Title>
-    <Space wrap className="billing-filter">
+    <div className="billing-page-title">
+      <Typography.Title level={2}>订单对账</Typography.Title>
+      <Button icon={<DownloadOutlined />} disabled={busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => { exportForm.resetFields(); exportForm.setFieldsValue({ customerId, dateField: 'ORDER', timeZone: 'Asia/Shanghai' }); setExportOpen(true); }}>导出客户账单</Button>
+    </div>
+    <div className="billing-search">
       <Input.Search allowClear placeholder="搜索运单号、订单号或客户" value={search} disabled={Boolean(batch)} onChange={(event) => { setSearch(event.target.value); setSelectedKeys([]); }} />
-      <Select aria-label="按客户筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部客户" style={{ minWidth: 160 }}
+      <Select aria-label="按客户筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部客户"
         value={customerId} disabled={Boolean(batch)} options={filterOptions('customer', 'username')} onChange={(value) => { setCustomerId(value); setSelectedKeys([]); }} />
-      <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务" style={{ minWidth: 180 }}
+      <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务"
         value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
-      <Select value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
+      <Select aria-label="按状态筛选账单" value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
         { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待供应商账单' },
         { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '基础运费异常' },
         { value: 'CONFIRMED', label: '已出账' },
       ]} />
-    </Space>
-    <Space wrap style={{ display: 'flex', marginBottom: 12 }}>
-      <Button disabled={busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => { exportForm.resetFields(); exportForm.setFieldsValue({ customerId, dateField: 'ORDER', timeZone: 'Asia/Shanghai' }); setExportOpen(true); }}>导出客户账单</Button>
+    </div>
+    <Space wrap className="billing-actions">
       <Button disabled={!selectedRows.length || busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => void recalculateSelected()}>批量重算（{selectedRows.length}）</Button>
       <Button type="primary" disabled={!selectedRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedRows)}>批量确认（{selectedRows.length}）</Button>
       <Button disabled={!confirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(confirmableRows)}>全部确认（{confirmableRows.length}）</Button>
       <Typography.Text type="secondary">全部确认包含当前筛选结果中的所有待核对账单。</Typography.Text>
     </Space>
-    <Typography.Paragraph type="secondary">重算采用最新配置，并按每票下单时间匹配有效价格和客户等级。重算仅保存费用结果，客户补扣或退款需会计确认。</Typography.Paragraph>
-    <Table rowKey="id" dataSource={rows} scroll={{ x: 1100 }} pagination={{ pageSize: 15 }}
+    <Typography.Paragraph type="secondary" className="billing-help">重算按下单时间匹配最新配置中的价格和客户等级。会计确认后执行补扣或退款。</Typography.Paragraph>
+    <Table className="billing-orders" rowKey="id" dataSource={rows} scroll={sm ? { x: 940 } : undefined} pagination={{ pageSize: 15 }}
       rowSelection={{
         fixed: true, columnWidth: 46, selectedRowKeys: selectedRows.map((item: any) => item.id), preserveSelectedRowKeys: true,
         onChange: (keys) => setSelectedKeys(keys.map(String)),
@@ -426,14 +467,28 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
           { key: 'clear', text: '清空选择', onSelect: () => setSelectedKeys([]) },
         ],
       }} columns={[
-      { title: '承运商运单号 / 订单号', render: (_, item: any) => <>{item.baseCostAnomaly && <ExclamationCircleFilled title={item.baseCostAnomalyReason ?? '基础运费异常，需会计核实'} style={{ color: '#faad14', marginRight: 6 }} />}<strong>{item.carrierTrackingNumber ?? item.orderNo}</strong>{item.carrierTrackingNumber && <div>{item.orderNo}</div>}</> },
-      { title: '客户', render: (_, item: any) => item.customer?.username },
-      { title: '服务', render: (_, item: any) => item.service?.name },
-      { title: '下单时间', dataIndex: 'createdAt', render: (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' },
-      { title: '收费重差额', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.systemChargeableWeightKg), weight) },
-      { title: '基础成本差额', render: (_, item: any) => item.costComparisonIncomplete ? <Typography.Text type="warning">无法核对</Typography.Text> : difference(item.costDifference, (value) => money(value, item.currency)) },
-      { title: '状态', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
-      { title: '操作', fixed: 'right', width: 190, render: (_, item: any) => <Space><Button size="small" disabled={busy || Boolean(batch) || Boolean(opening)} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button>{item.status === 'CONFIRMED' && <Button size="small" danger disabled={busy || Boolean(batch) || Boolean(opening)} onClick={() => void open(item.id, 'reopen')}>打回重审</Button>}</Space> },
+      { title: sm ? '承运商运单号 / 订单号' : '运单信息', className: 'billing-order-number', width: sm ? '20%' : undefined, render: (_, item: any) => <>
+        {item.baseCostAnomaly && <ExclamationCircleFilled title={item.baseCostAnomalyReason ?? '基础运费异常，需会计核实'} className="billing-anomaly" />}
+        <strong>{item.carrierTrackingNumber ?? item.orderNo}</strong>
+        {item.carrierTrackingNumber && <small>{item.orderNo}</small>}
+        {!sm && <>
+          <small>{item.customer?.username} · {item.service?.name}</small>
+          <small>{orderTimestamp(item.createdAt)}</small>
+          <small>收费重差额 {difference(weightDifference(item.finalChargeableWeightKg, item.systemChargeableWeightKg), weight)}</small>
+          <small>基础成本差额 {costDelta(item)}</small>
+        </>}
+      </> },
+      { title: '客户', responsive: ['sm'], render: (_, item: any) => item.customer?.username },
+      { title: '服务', responsive: ['sm'], render: (_, item: any) => item.service?.name },
+      { title: '下单时间', responsive: ['sm'], width: 100, dataIndex: 'createdAt', render: orderTimestamp },
+      { title: '收费重差额', responsive: ['sm'], width: 92, align: 'right', render: (_, item: any) => difference(weightDifference(item.finalChargeableWeightKg, item.systemChargeableWeightKg), weight) },
+      { title: '基础成本差额', responsive: ['sm'], width: 110, align: 'right', render: (_, item: any) => costDelta(item) },
+      { title: '状态', responsive: ['sm'], width: 110, align: 'center', dataIndex: 'status', render: (value) => statusTag(value, reviewLabels) },
+      { title: sm ? '操作' : '状态与操作', fixed: sm ? 'right' : false, width: sm ? 158 : 108, align: sm ? 'left' : 'center', render: (_, item: any) => <Space size={sm ? 4 : 8} direction={sm ? 'horizontal' : 'vertical'} wrap>
+        {!sm && statusTag(item.status, reviewLabels)}
+        <Button size="small" disabled={busy || Boolean(batch) || Boolean(opening)} loading={opening === item.id} onClick={() => void open(item.id)}>查看对账</Button>
+        {item.status === 'CONFIRMED' && <Button size="small" danger disabled={busy || Boolean(batch) || Boolean(opening)} onClick={() => void open(item.id, 'reopen')}>打回重审</Button>}
+      </Space> },
     ]} />
     <Modal title="导出客户账单" open={exportOpen} footer={null} onCancel={() => { if (!exportBusy) setExportOpen(false); }} closable={!exportBusy} maskClosable={!exportBusy}>
       <Typography.Paragraph type="secondary">仅导出已出账、未取消的提单。可只选日期、只选客户，或同时设置；导出范围以本窗口为准。附加费按客户实际收费项目动态增加列。</Typography.Paragraph>
@@ -495,95 +550,114 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         </> },
       ]} />
     </Modal>
-    <Drawer width="min(900px, 100vw)" open={Boolean(detail)} title={order?.carrierTrackingNumber ?? order?.orderNo ?? '对账详情'} onClose={() => setDetail(null)}
+    <Drawer width="min(1100px, 100vw)" rootClassName="reconciliation-drawer" open={Boolean(detail)}
+      title={<div className="reconciliation-title">
+        <span>{order?.carrierTrackingNumber ?? order?.orderNo ?? '对账详情'}</span>
+        {statusTag(reconciliation?.status ?? 'AWAITING_INVOICE', reviewLabels)}
+      </div>}
+      onClose={() => setDetail(null)}
       extra={pending && <Space>
         <Button disabled={busy} onClick={() => setAction('recalculate')}>重算费用</Button>
         <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldsValue({ finalReceivableAmount: quote?.total, expectedCalculatedAmount: quote?.total }); setAction('confirm'); }}>会计确认</Button>
       </Space> || (reconciliation?.status === 'CONFIRMED' && <Button danger disabled={busy || Boolean(batch)} onClick={() => setAction('reopen')}>打回重审</Button>)}>
-      {order && <>
-        <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
-          { key: 'order', label: '系统订单', children: order.orderNo },
-          { key: 'customer', label: '客户', children: order.customer?.username },
-          { key: 'estimate', label: '下单预估收费重', children: weight(order.estimatedChargeableKg) },
-          { key: 'status', label: '状态', children: statusTag(reconciliation?.status ?? 'AWAITING_INVOICE', reviewLabels) },
-          ...(source ? [{ key: 'source', label: '账单来源', span: 3, children: <>{source.batch.originalFilename} · 第 {source.lineNo} 行{raw?.invoiceNumber && <> · 发票 {raw.invoiceNumber}</>}</> }] : []),
-        ]} />
-        {!reconciliation && <Alert type="info" showIcon message="该提单正在等待供应商账单" />}
-        {detail.reopenHistory?.length > 0 && <Collapse style={{ marginBottom: 12 }} items={[{ key: 'reopen-history', label: `打回重审记录（最近 ${detail.reopenHistory.length} 次）`, children: detail.reopenHistory.map((event: any) => <Typography.Paragraph key={event.id}>
-          {new Date(event.createdAt).toLocaleString('zh-CN', { hour12: false })} · {event.snapshot.reason}
-          <br /><Typography.Text type="secondary">原确认应收 {money(event.snapshot.previousFinalAmount, order.currency)}；结算余额撤销调整 {money(event.snapshot.previousDifferenceAmount, order.currency)}。</Typography.Text>
-        </Typography.Paragraph>) }]} />}
-        <Divider orientation="left">重量与成本</Divider>
-        <Table rowKey="key" size="small" pagination={false} scroll={{ x: 480 }} dataSource={comparisons} columns={[
-          { title: '核对项', dataIndex: 'metric' }, { title: '系统', dataIndex: 'system', align: 'right' },
-          { title: source?.batch.supplier.name ?? '供应商', dataIndex: 'supplier', align: 'right' }, { title: '供应商 − 系统', dataIndex: 'delta', align: 'right' },
-        ]} />
-        <Typography.Paragraph className="billing-note" type="secondary">系统实重取下单录入值，系统收费重取重算计价重量。基础运费取重算后的成本表结果{quote?.costVersion ? `（${quote.costVersion}）` : ''}。异常仅比较账单折后基础运费与系统基础成本。系统燃油费为客户实际计收金额，客户应收按下方结算明细核实。</Typography.Paragraph>
-        {detail.cost.message && <Alert type={detail.cost.baseReview?.anomaly || feeBreakdown?.hasMissingAmounts ? "warning" : "success"} showIcon message={detail.cost.message} style={{ marginBottom: 12 }} />}
-        {['BILL_AND_CURRENT_SERVICE', 'SUPPLIER_BILL'].includes(quote?.weightCalculation?.basis) && <Descriptions size="small" column={2} items={[
-          { key: 'method', label: '重算取重规则', children: quote.weightCalculation.basis === 'SUPPLIER_BILL' ? '账单收费重按成本表进位后计费；附加费逐箱检测' : quote.billingMethod === 'MAX_ACTUAL_OR_VOLUMETRIC' ? '实重、体积重取大，且不低于账单收费重' : '实重计费，且不低于账单收费重' },
-          { key: 'actual', label: '本次每箱实重 kg', children: quote.weightCalculation.actualWeightsKg?.join(' / ') },
-          { key: 'volume', label: '本次每箱体积重 kg', children: quote.weightCalculation.volumetricWeightsKg?.map((v: string) => Number(v).toFixed(3)).join(' / ') || '—' },
-          ...(quote.weightCalculation.supplierPackageChargeableWeightsKg?.some((v: string | null) => v != null) ? [{ key: 'package-billed', label: '每箱账单收费重 kg', children: quote.weightCalculation.supplierPackageChargeableWeightsKg.map((v: string | null) => v ?? '未提供').join(' / ') }] : []),
-          ...(quote.weightCalculation.surchargeChargeableWeightsKg?.length ? [{ key: 'package-surcharge', label: '附加费每箱检测收费重 kg', children: quote.weightCalculation.surchargeChargeableWeightsKg.join(' / ') }] : []),
-          { key: 'calculated', label: '重算计价收费重 kg', children: quote.calculatedChargeableWeightsKg?.join(' + ') },
-        ]} />}
-        {quote?.weightRoundingStepKg && <Typography.Paragraph>
-          成本表按 {quote.weightRoundingStepKg} kg 向上进位，系统重算使用收费重 {quote.calculatedChargeableWeightsKg?.join(' + ')} kg。
-        </Typography.Paragraph>}
-        {detail.quoteError && <Alert type="warning" showIcon message={detail.quoteError} />}
-        <Typography.Paragraph type="secondary">{quote?.invoiceSettlementVersion === 1 ? '此票保留原出账口径：客户燃油按系统计算，同类系统附加费保留原客户报价；打回重审后按新对账口径重算。' : '客户燃油费按系统设置计算。附加费优先使用账单明确金额；账单未列金额时，使用系统命中规则的成本，不采用客户等级报价。明确为0的账单金额按0结算。'}</Typography.Paragraph>
-        {(fedex || quote?.surchargeItems?.length > 0) && <Card size="small" title="附加费核对与结算明细" extra={fedex ? `账单附加费合计 ${money(feeBreakdown?.surcharges, source.currency)}` : undefined} style={{ marginBottom: 12 }}>
-          <Typography.Paragraph type="secondary">超重、尺寸检测采用可匹配的账单实重和重算收费重，缺失的尺寸或每箱实重沿用下单数据。成本差额为账单减系统成本；客户应收按账单金额优先、缺金额按系统成本结算，由会计确认。</Typography.Paragraph>
-          <Table size="small" rowKey="code" pagination={false} scroll={{ x: 1150 }} locale={{ emptyText: '本票暂无附加费' }} dataSource={billingSurchargeRows(quote, feeBreakdown?.items)} columns={[
-            { title: '费用', width: 160, render: (_, item) => <>{item.name ?? surchargeLabels[item.code] ?? item.code}<div><Tag color={['账单后补', '按账单金额'].includes(item.source) ? 'gold' : undefined}>{item.source}</Tag></div></> },
-            { title: '系统成本', dataIndex: 'cost', width: 110, align: 'right', render: (v) => money(v, order.currency) },
-            { title: '账单成本', dataIndex: 'supplier', width: 110, align: 'right', render: (v) => fedex ? v == null ? '未列金额' : money(v, source.currency) : '—' },
-            { title: '成本差额', dataIndex: 'difference', width: 110, align: 'right', render: (v) => fedex ? difference(v, value => money(value, order.currency)) : '—' },
-            { title: '客户应收', dataIndex: 'price', width: 110, align: 'right', render: (v, item) => item.source === '已包含偏远费' ? '已含偏远费' : money(v, order.currency) },
-            { title: '检测依据', width: 240, render: (_, item) => <><div style={{ whiteSpace: 'pre-wrap' }}>{item.formula ?? '—'}</div>{item.matchedBoxes.length > 0 && <div>命中箱序号：{item.matchedBoxes.join('、')}</div>}{item.quantity != null && <div>数量：{item.quantity}</div>}</> },
-            { title: '账单原始名称 / Excel 来源', width: 240, render: (_, item) => item.bill.length ? item.bill.map((fee, index) => <div key={index} style={{ marginBottom: 4 }}>{fee.label} · {money(fee.amount, source?.currency)}{fee.labelColumn && fee.amountColumn && <div><Typography.Text type="secondary">{fee.labelColumn}{fee.lineNo ?? ''} / {fee.amountColumn}{fee.lineNo ?? ''}</Typography.Text></div>}</div>) : '—' },
+      {order && <div key={order.id} className="reconciliation-body">
+        <ReconciliationSummary order={order} charges={detail.charges} status={reconciliation?.status}
+          source={source} quoteError={detail.quoteError} />
+
+        <section className="reconciliation-section">
+          <h3>重量与成本核对
+            {detail.cost.baseReview?.difference != null && !detail.cost.baseReview.anomaly &&
+              <span className="cost-match"><CheckCircleFilled /> 基础运费一致</span>}
+          </h3>
+          {costWarning && detail.cost.message && <Alert type="warning" showIcon message={detail.cost.message} />}
+          {detail.cost.baseReview?.anomaly && detail.cost.baseReview.reason &&
+            detail.cost.baseReview.reason !== detail.cost.message &&
+            <Alert type="warning" showIcon message={detail.cost.baseReview.reason} />}
+          <Table rowKey="key" size="small" pagination={false} className="review-costs" dataSource={comparisons} columns={[
+            { title: '核对项目', dataIndex: 'metric' }, { title: '系统', dataIndex: 'system', align: 'right' },
+            { title: source?.batch.supplier.name ?? '供应商', dataIndex: 'supplier', align: 'right' },
+            { title: sm ? '供应商 − 系统' : '差异', dataIndex: 'delta', align: 'right' },
           ]} />
-        </Card>}
-        {source && !fedex && <Typography.Paragraph>手工录入供应商成本 {money(source.supplierFinalCost, source.currency ?? source.batch.currency)}</Typography.Paragraph>}
-        {fedex && <>
-        <Collapse items={[
-          { key: 'charges', label: `基础运费与燃油明细 · 对账合计 ${money(feeBreakdown?.total ?? source.supplierFinalCost, source.currency)}`, children:
-            <Table rowKey={(_, index) => String(index)} size="small" pagination={false}
-              dataSource={feeBreakdown?.items.filter((item: any) => item.category === 'BASE' || item.category === 'FUEL') ?? []} columns={[
-              { title: '费用类别', dataIndex: 'category', render: (value) => (({ BASE: '基础运费', FUEL: '燃油费', SURCHARGE: '附加费', UNKNOWN: '待分类' } as Record<string, string>)[value] ?? value) },
-              { title: '费用名称', dataIndex: 'name' }, { title: '账单原始名称', dataIndex: 'label' },
-              { title: '金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
-            ]} /> },
-          { key: 'original', label: '原始发票记录（税额仅留档）', children: <>
-            <Descriptions size="small" column={2} items={[
-              { key: 'gross', label: '原始含税金额', children: money(raw.grossAmount, source.currency) },
-              { key: 'tax', label: '排除的税额', children: money(feeBreakdown?.excludedTax ?? raw.taxAmount, source.currency) },
+          {source && !fedex && <Typography.Paragraph className="reconciliation-check-note">
+            手工录入供应商成本 {money(source.supplierFinalCost, source.currency ?? source.batch.currency)}
+          </Typography.Paragraph>}
+        </section>
+
+        {surchargeRows.length > 0 && <section className="reconciliation-section">
+          <h3>附加费核对与结算明细
+            {fedex && <span className="surcharge-total">账单附加费合计 {money(feeBreakdown?.surcharges, source.currency)}</span>}
+          </h3>
+          <Table<SurchargeRow> className="surcharge-table" size="small" rowKey="code" pagination={false}
+            dataSource={surchargeRows}
+            expandable={{
+              columnWidth: 36,
+              expandRowByClick: true,
+              expandIcon: ({ expanded, onExpand, record }) => <Button
+                type="text" size="small" aria-expanded={expanded}
+                aria-label={`${expanded ? '收起' : '展开'}${record.name ?? surchargeLabels[record.code] ?? record.code}依据`}
+                icon={expanded ? <DownOutlined /> : <RightOutlined />}
+                onClick={event => { event.stopPropagation(); onExpand(record, event); }}
+              />,
+              expandedRowRender: item => <SurchargeEvidence item={item} currency={source?.currency ?? order.currency} />,
+            }}
+            columns={[
+              { title: '费用名称', render: (_, item) => <>
+                {item.name ?? surchargeLabels[item.code] ?? item.code}
+                {!sm && <small>{item.source}</small>}
+              </> },
+              { title: '系统成本', dataIndex: 'cost', align: 'right', render: value => money(value, order.currency) },
+              { title: '账单成本', dataIndex: 'supplier', align: 'right', render: (value, item) =>
+                item.bill.length && value == null ? '未列金额' : money(value, source?.currency) },
+              { title: '客户应收', dataIndex: 'price', align: 'right', render: (value, item) =>
+                item.source === '已包含偏远费' ? '已含偏远费' : <strong>{money(value, order.currency)}</strong> },
+              { title: '结算依据', dataIndex: 'source', align: 'center', responsive: ['sm'], render: value =>
+                <Tag bordered={false} color={['账单后补', '按账单金额'].includes(value) ? 'blue' : 'default'}>{value}</Tag> },
             ]} />
-            <Table rowKey={(_, index) => String(index)} size="small" pagination={false} dataSource={raw.fees ?? []} columns={[
-              { title: '原始费用名称', dataIndex: 'label' },
-              { title: '原始金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
-            ]} />
-          </> },
-          ...(raw.packages?.length ? [{ key: 'packages', label: `FedEx 包裹 · ${raw.packages.length} 件`, children:
-            <Table rowKey="lineNo" size="small" dataSource={raw.packages} pagination={false} scroll={{ x: 480 }} columns={[
+        </section>}
+
+        {(hasWeightDetail || fedex || detail.reopenHistory?.length > 0) && <Collapse className="reconciliation-records" items={[
+          ...(hasWeightDetail || (fedex && raw.packages?.length) ? [{ key: 'packages', label: '包裹重量明细', children: <>
+            {hasWeightDetail && <Descriptions size="small" column={{ xs: 1, sm: 2 }} items={[
+              { key: 'actual', label: '本次每箱实重 kg', children: weightCalculation.actualWeightsKg?.join(' / ') },
+              { key: 'volume', label: '本次每箱体积重 kg', children: weightCalculation.volumetricWeightsKg?.map((v: string) => Number(v).toFixed(3)).join(' / ') || '—' },
+              ...(weightCalculation.supplierPackageChargeableWeightsKg?.some((v: string | null) => v != null) ? [{ key: 'package-billed', label: '每箱账单收费重 kg', children: weightCalculation.supplierPackageChargeableWeightsKg.map((v: string | null) => v ?? '未提供').join(' / ') }] : []),
+              ...(weightCalculation.surchargeChargeableWeightsKg?.length ? [{ key: 'package-surcharge', label: '附加费每箱检测收费重 kg', children: weightCalculation.surchargeChargeableWeightsKg.join(' / ') }] : []),
+              { key: 'calculated', label: '重算计价收费重 kg', children: quote.calculatedChargeableWeightsKg?.join(' + ') },
+            ]} />}
+            {fedex && raw.packages?.length > 0 && <Table rowKey="lineNo" size="small" dataSource={raw.packages} pagination={false} scroll={{ x: 480 }} columns={[
               { title: 'Excel 行', dataIndex: 'lineNo' }, { title: '包裹运单号', dataIndex: 'trackingNumber' },
               { title: '实重', dataIndex: 'actualWeightKg', render: weight }, { title: '收费重', dataIndex: 'chargeableWeightKg', render: weight },
-            ]} /> }] : []),
-        ]} />
-        </>}
-        <Divider orientation="left">客户结算</Divider>
-        <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }} items={[
-          { key: 'precharged', label: '已预扣', children: money(order.prechargedAmount, order.currency) },
-          { key: 'fuelRate', label: '下单时刻匹配燃油率', children: quote?.fuelSurcharge ? `${quote.fuelSurcharge.percent}% · ${String(quote.fuelSurcharge.effectiveFrom).slice(0, 10)} 至 ${String(quote.fuelSurcharge.effectiveTo).slice(0, 10)}（UTC）` : '该下单时刻无费率，按 0 计收' },
-          { key: 'systemFuel', label: '客户燃油费（系统规则）', children: money(quote?.fuelFee, order.currency) },
-          { key: 'recalculated', label: '重算应收', children: money(quote?.total, order.currency) },
-          { key: 'final', label: '已出账应收', children: money(reconciliation?.finalAmount, order.currency) },
-          ...(reconciliation?.differenceAmount == null ? [] : [{ key: 'delta', label: '结算差额', children: money(reconciliation.differenceAmount, order.currency) }]),
-        ]} />
-      </>}
+            ]} />}
+          </> }] : []),
+          ...(fedex ? [
+            { key: 'charges', label: `基础运费与燃油明细 · 对账合计 ${money(feeBreakdown?.total ?? source.supplierFinalCost, source.currency)}`, children:
+              <Table rowKey={(_, index) => String(index)} size="small" pagination={false}
+                dataSource={feeBreakdown?.items.filter((item: any) => item.category === 'BASE' || item.category === 'FUEL') ?? []} columns={[
+                { title: '费用类别', dataIndex: 'category', render: (value) => (({ BASE: '基础运费', FUEL: '燃油费', SURCHARGE: '附加费', UNKNOWN: '待分类' } as Record<string, string>)[value] ?? value) },
+                { title: '费用名称', dataIndex: 'name' }, { title: '账单原始名称', dataIndex: 'label' },
+                { title: '金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
+              ]} /> },
+            { key: 'original', label: '原始发票记录（税额仅留档）', children: <>
+              <Descriptions size="small" column={2} items={[
+                { key: 'gross', label: '原始含税金额', children: money(raw.grossAmount, source.currency) },
+                { key: 'tax', label: '排除的税额', children: money(feeBreakdown?.excludedTax ?? raw.taxAmount, source.currency) },
+              ]} />
+              <Table rowKey={(_, index) => String(index)} size="small" pagination={false} dataSource={raw.fees ?? []} columns={[
+                { title: '原始费用名称', dataIndex: 'label' },
+                { title: '原始金额', dataIndex: 'amount', align: 'right', render: (value) => money(value, source.currency) },
+              ]} />
+            </> },
+          ] : []),
+          ...(detail.reopenHistory?.length ? [{ key: 'reopen-history', label: `打回重审记录（最近 ${detail.reopenHistory.length} 次）`,
+            children: detail.reopenHistory.map((event: any) => <Typography.Paragraph key={event.id}>
+              {new Date(event.createdAt).toLocaleString('zh-CN', { hour12: false })} · {event.snapshot.reason}
+              <br /><Typography.Text type="secondary">原确认应收 {money(event.snapshot.previousFinalAmount, order.currency)}，结算余额撤销调整 {money(event.snapshot.previousDifferenceAmount, order.currency)}。</Typography.Text>
+            </Typography.Paragraph>),
+          }] : []),
+        ]} />}
+      </div>}
     </Drawer>
-    <Modal open={action === 'recalculate'} destroyOnClose title="按当前服务配置重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
+    <Modal open={action === 'recalculate'} destroyOnHidden title="按当前服务配置重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       {order && <Form key={order.id} layout="vertical" initialValues={{
         boxes: order.boxes.map((box: any, index: number) => ({ boxId: box.id, finalChargeableWeightKg: quote?.weightCalculation?.supplierPackageChargeableWeightsKg?.[index] ?? box.finalChargeableWeightKg })),
       }} onFinish={submit}>
