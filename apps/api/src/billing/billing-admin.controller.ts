@@ -120,6 +120,11 @@ export class BillingAdminController {
   @Get('reconciliation-orders/:orderId')
   getReconciliationOrder(@Param('orderId') orderId: string) { return this.billing.getReconciliationOrder(orderId); }
 
+  @Post('reconciliation-orders/:orderId/recalculate')
+  recalculateBeforeInvoice(@Param('orderId') orderId: string, @CurrentUser() operator: AuthPrincipal) {
+    return this.billing.recalculateBeforeInvoice(orderId, operator.sub);
+  }
+
   @Get('cancellation-refunds')
   /** 兼容新规则上线前已经产生的待退款记录；新取消订单直接在取消事务中退款。 */
   listCancellationRefunds() { return this.billing.listCancellationRefunds(); }

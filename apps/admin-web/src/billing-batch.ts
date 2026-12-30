@@ -75,6 +75,7 @@ export async function recalculateBillingOrdersSequentially(
   handlers: {
     load: (orderId: string) => Promise<any>;
     recalculate: (reconciliationId: string) => Promise<any>;
+    recalculateBeforeInvoice: (orderId: string) => Promise<any>;
     progress: (items: BillingRecalculationItem[]) => void;
     errorMessage: (error: unknown) => string;
   },
@@ -90,8 +91,14 @@ export async function recalculateBillingOrdersSequentially(
       const detail = await handlers.load(items[index].orderId);
       items[index] = { ...items[index], asOfDate: detail.order?.createdAt };
       if (!detail.order || detail.order.shipmentStatus === 'CANCELLED' || detail.order.feeStatus === 'REFUNDED') throw new Error('订单已取消或已退款');
-      if (detail.reconciliation?.status !== 'PENDING_FINANCE_CONFIRMATION') throw new Error('只有待会计核对的账单可以重算');
-      const result = await handlers.recalculate(detail.reconciliation.id);
+      let result;
+      if (detail.reconciliation?.status === 'PENDING_FINANCE_CONFIRMATION') {
+        result = await handlers.recalculate(detail.reconciliation.id);
+      } else if (!detail.reconciliation && detail.canRecalculateBeforeInvoice) {
+        result = await handlers.recalculateBeforeInvoice(items[index].orderId);
+      } else {
+        throw new Error('只有待供应商账单或待会计核对的运单可以重算');
+      }
       // A valid saved result is required; a quote preview alone is insufficient.
       if (!result.id || result.calculatedAmount == null || !result.asOfDate) throw new Error('未收到已保存的重算结果，请刷新详情核查');
       const calculatedAmount = amount(cents(String(result.calculatedAmount)));

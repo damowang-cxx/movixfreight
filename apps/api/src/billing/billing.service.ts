@@ -47,6 +47,21 @@ const reviewOrderSelect = {
 } satisfies Prisma.OrderSelect;
 type ReviewOrder = Prisma.OrderGetPayload<{ select: typeof reviewOrderSelect }>;
 
+const latestPreInvoiceRecalculation = {
+  where: { reconciliationId: null },
+  orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  take: 1,
+} satisfies Prisma.OrderPriceRecalculationFindManyArgs;
+
+function canRecalculateBeforeInvoice(order: {
+  shipmentStatus: ShipmentStatus;
+  feeStatus: FeeStatus;
+  reconciliation?: { id: string } | null;
+}) {
+  return !order.reconciliation && order.shipmentStatus !== ShipmentStatus.CANCELLED
+    && (order.feeStatus === FeeStatus.PRECHARGED || order.feeStatus === FeeStatus.FINAL_WEIGHT_PENDING);
+}
+
 type CreateImportInput = {
   supplierId: string;
   channelId?: string;
@@ -275,6 +290,7 @@ export class BillingService {
         ...reviewOrderSelect,
         customer: { select: { id: true, customerNo: true, username: true } }, service: { select: { id: true, name: true, measurementMethod: true } },
         estimatedChargeableKg: true, finalChargeableWeightKg: true,
+        priceRecalculations: { ...latestPreInvoiceRecalculation, select: { chargeableWeightsKg: true } },
         reconciliation: {
           select: {
             id: true, status: true, finalAmount: true,
@@ -290,8 +306,12 @@ export class BillingService {
     await Promise.all(Array.from({ length: Math.min(4, orders.length) }, async () => {
       while (cursor < orders.length) {
         const index = cursor++;
-        const { reconciliation, ...order } = orders[index];
+        const { reconciliation, priceRecalculations = [], ...order } = orders[index];
+        const canEstimate = canRecalculateBeforeInvoice(orders[index]);
         let quote: unknown = reconciliation?.recalculations[0]?.quoteSnapshot;
+        if (canEstimate && priceRecalculations[0]) {
+          quote = { calculatedChargeableWeightsKg: priceRecalculations[0].chargeableWeightsKg };
+        }
         if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
           try { ({ quote } = await this.quoteReviewOrder(order, order.createdAt, [], reconciliation.sourceLine.rawData)); }
           catch (error) { if (!(error instanceof HttpException)) throw error; quote = null; }
@@ -303,6 +323,7 @@ export class BillingService {
         baseCostAnomaly: reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION && cost.baseReview.anomaly,
         baseCostAnomalyReason: cost.baseReview.reason,
         reconciliationId: reconciliation?.id,
+        canRecalculateBeforeInvoice: canEstimate,
         status: reconciliation?.status ?? 'AWAITING_INVOICE',
         finalAmount: reconciliation?.finalAmount,
         costDifference: cost.baseReview.difference,
@@ -319,6 +340,7 @@ export class BillingService {
       where: { id: orderId, ...activeOrder },
       select: {
         ...reviewOrderSelect,
+        priceRecalculations: { ...latestPreInvoiceRecalculation, select: { quoteSnapshot: true, createdAt: true } },
         feeLines: {
           where: { OR: [orderPrechargeFeeWhere, { feeType: 'FINAL_RECEIVABLE', isFinal: true }, { feeType: 'RECONCILIATION_REOPEN' }] },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -333,13 +355,15 @@ export class BillingService {
       },
     });
     if (!order) throw new NotFoundException('有效订单不存在');
-    const { reconciliation, feeLines = [], ...detail } = order;
+    const { reconciliation, feeLines = [], priceRecalculations = [], ...detail } = order;
+    const canEstimate = canRecalculateBeforeInvoice(order);
+    const preInvoice = canEstimate ? priceRecalculations[0] : undefined;
     const confirmed = feeLines.find(line => line.feeType === 'FINAL_RECEIVABLE' && line.isFinal)?.snapshot as {
       reconciliationId?: string; quoteSnapshot?: Prisma.JsonValue;
     } | null | undefined;
     let quote: unknown = reconciliation?.status === ReconciliationStatus.CONFIRMED && confirmed?.reconciliationId === reconciliation.id
       ? confirmed?.quoteSnapshot ?? reconciliation.recalculations[0]?.quoteSnapshot
-      : reconciliation?.recalculations[0]?.quoteSnapshot;
+      : reconciliation?.recalculations[0]?.quoteSnapshot ?? preInvoice?.quoteSnapshot;
     let quoteError: string | undefined;
     if (reconciliation?.status === ReconciliationStatus.PENDING_FINANCE_CONFIRMATION) {
       try {
@@ -354,6 +378,8 @@ export class BillingService {
     const prechargeFees = feeLines.filter(line => orderPrechargeFeeWhere.feeType.in.includes(line.feeType) && !line.isFinal);
     return {
       order: detail, reconciliation, quote, quoteError, reopenHistory,
+      canRecalculateBeforeInvoice: canEstimate,
+      preInvoiceRecalculatedAt: preInvoice?.createdAt,
       charges: reconciliationCharges({ ...detail, feeLines: prechargeFees }, quote, reconciliation),
       systemChargeableWeightKg: reconciliationChargeableWeight(quote),
       supplierFeeBreakdown: fedexFeeBreakdown(reconciliation?.sourceLine.rawData),
@@ -384,6 +410,46 @@ export class BillingService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
+  async recalculateBeforeInvoice(orderId: string, createdById: string) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: { ...reviewOrderSelect, supplierRouteSnapshot: true, reconciliation: { select: { id: true } } },
+    });
+    if (!order) throw new NotFoundException('运单不存在');
+    if (!canRecalculateBeforeInvoice(order)) throw new ConflictException('仅待供应商账单且仍有预扣记录的运单可按下单数据重算');
+
+    const asOfDate = order.createdAt;
+    const savedEstimates = (order.supplierRouteSnapshot as { boxEstimatedChargeableKg?: unknown } | null)?.boxEstimatedChargeableKg;
+    const estimatesByBox = new Map<string, string>();
+    if (Array.isArray(savedEstimates)) {
+      for (const entry of savedEstimates) {
+        if (typeof entry?.boxNo === 'string' && typeof entry.estimatedChargeableKg === 'string') {
+          estimatesByBox.set(entry.boxNo, entry.estimatedChargeableKg);
+        }
+      }
+    }
+    const weights = order.service.measurementMethod === MeasurementMethod.PER_SHIPMENT
+      ? [order.estimatedChargeableKg.toString()]
+      : order.boxes.map(box => estimatesByBox.get(box.boxNo) ?? box.weightKg.toString());
+    if (!weights.length || weights.some(weight => !/^\d+(\.\d+)?$/.test(weight) || new Prisma.Decimal(weight).lte(0))) {
+      throw new BadRequestException('下单预估收费重缺失或无效，无法重算');
+    }
+    const quote = await this.pricing.quote(order.customerId, order.serviceId, order.recipientCountryCode, weights, order.recipientPostcode,
+      order.boxes.map(box => ({
+        lengthCm: box.lengthCm.toString(), widthCm: box.widthCm.toString(), heightCm: box.heightCm.toString(), weightKg: box.weightKg.toString(),
+      })), { asOf: asOfDate });
+    if (quote.currency !== order.currency) throw new ConflictException('重算币种与订单币种不同，请核对成本表');
+
+    return this.prisma.$transaction(async tx => {
+      const current = await tx.order.findUnique({
+        where: { id: orderId },
+        select: { shipmentStatus: true, feeStatus: true, reconciliation: { select: { id: true } } },
+      });
+      if (!current || !canRecalculateBeforeInvoice(current)) throw new ConflictException('运单状态已变化，请刷新后按当前状态重算');
+      return this.saveRecalculation(tx, { orderId, reconciliationId: null }, asOfDate, quote, createdById);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
   async recalculate(reconciliationId: string, input: { boxes?: Array<{ boxId: string; finalChargeableWeightKg: string }> }, createdById: string) {
     const reconciliation = await this.prisma.orderReconciliation.findUnique({
       where: { id: reconciliationId }, include: { sourceLine: { select: { rawData: true } }, order: { select: reviewOrderSelect } },
@@ -392,7 +458,7 @@ export class BillingService {
     this.ensureRecalculationAllowed(reconciliation);
     const asOfDate = reconciliation.order.createdAt;
     if (Number.isNaN(asOfDate.valueOf())) throw new BadRequestException('重算计费日期无效');
-    const { weights, quote } = await this.quoteReviewOrder(reconciliation.order, asOfDate, input.boxes, reconciliation.sourceLine.rawData);
+    const { quote } = await this.quoteReviewOrder(reconciliation.order, asOfDate, input.boxes, reconciliation.sourceLine.rawData);
     const record = await this.prisma.$transaction(async (tx) => {
       const current = await tx.orderReconciliation.findUniqueOrThrow({
         where: { id: reconciliationId },
@@ -404,7 +470,7 @@ export class BillingService {
           await tx.orderBox.update({ where: { id: box.boxId }, data: { finalChargeableWeightKg: box.finalChargeableWeightKg } });
         }
       }
-      return this.saveRecalculation(tx, reconciliation, asOfDate, { weights, quote }, createdById);
+      return this.saveRecalculation(tx, { orderId: reconciliation.orderId, reconciliationId }, asOfDate, quote, createdById);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     return { ...record, quote };
   }
@@ -465,14 +531,14 @@ export class BillingService {
 
   private saveRecalculation(
     tx: Prisma.TransactionClient,
-    reconciliation: { id: string; orderId: string },
+    scope: { reconciliationId: string | null; orderId: string },
     asOfDate: Date,
-    { quote }: Awaited<ReturnType<BillingService['quoteReviewOrder']>>,
+    quote: { total: string; calculatedChargeableWeightsKg: string[] },
     createdById: string,
   ) {
     return tx.orderPriceRecalculation.create({
       data: {
-        reconciliationId: reconciliation.id, orderId: reconciliation.orderId, asOfDate,
+        ...scope, asOfDate,
         calculatedAmount: quote.total, chargeableWeightsKg: quote.calculatedChargeableWeightsKg,
         quoteSnapshot: JSON.parse(JSON.stringify(quote)) as Prisma.InputJsonValue, createdById,
       },
@@ -506,7 +572,8 @@ export class BillingService {
         if (!finalAmount.eq(priced.quote.total) && !input.confirmationNote?.trim()) throw new BadRequestException('手工调整最终应收时，请填写确认备注说明调整原因');
         const review = baseFreightReview(reconciliation.sourceLine.rawData, reconciliation.currency, priced.quote);
         if (review.anomaly && !input.acknowledgeBaseCostAnomaly) throw new ConflictException('基础运费存在异常，需会计明确确认后继续');
-        confirmedCalculation = await this.saveRecalculation(tx, reconciliation, reconciliation.order.createdAt, priced, confirmedById);
+        confirmedCalculation = await this.saveRecalculation(tx, { orderId: reconciliation.orderId, reconciliationId },
+          reconciliation.order.createdAt, priced.quote, confirmedById);
       }
 
       const difference = finalAmount.minus(reconciliation.prechargedAmount);

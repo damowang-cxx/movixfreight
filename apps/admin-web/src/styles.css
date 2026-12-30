@@ -321,6 +321,7 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .charge-currency, .surcharge-total { color: var(--muted); font-size: 13px; font-weight: 500; }
 .cost-match { display: inline-flex; align-items: center; gap: 6px; color: var(--positive); font-size: 13px; font-weight: 600; }
 .reconciliation-section .ant-alert { margin: 0 16px 12px; }
+.reconciliation-section .reconciliation-estimate-note { background: var(--controls); border-color: var(--edge); }
 .reconciliation-section .ant-table { border-radius: 0; }
 .reconciliation-check-note { margin: 12px 18px; }
 .charge-table-scroll { overflow-x: auto; }

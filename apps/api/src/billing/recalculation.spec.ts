@@ -28,15 +28,84 @@ function fixture() {
   const order: any = { id: 'o', orderNo: 'ORD', createdAt, customerId: 'c', serviceId: 's', recipientCountryCode: 'ES', recipientPostcode: '28906', currency: 'EUR', shipmentStatus: 'GENERATED', feeStatus: 'RECONCILIATION_PENDING', finalChargeableWeightKg: d('26.2'), supplierActualWeightKg: d('13.8'), service: { measurementMethod: 'PER_BOX' }, feeLines: [{ snapshot: originalSnapshot }], boxes: [{ id: 'box', boxNo: 'BOX-1', weightKg: d('13.8'), lengthCm: d(65), widthCm: d(52), heightCm: d(39), finalChargeableWeightKg: d('26.2') }] };
   const reconciliation: any = { id: 'r', orderId: 'o', order, status: 'PENDING_FINANCE_CONFIRMATION', sourceLine: { rawData: { source: 'fedex-xlsx', packages: [], fees: [] } } };
   const saved: any[] = [];
+  const state = { beforeSave: () => {}, reconciliation: null as typeof reconciliation | null };
+  const currentOrder = async () => ({ ...order, reconciliation: state.reconciliation });
   const tx: any = {
+    order: { findUnique: currentOrder },
     orderReconciliation: { findUniqueOrThrow: async () => reconciliation },
     orderBox: { update: async ({ data }: any) => { order.boxes[0].finalChargeableWeightKg = d(data.finalChargeableWeightKg); } },
-    orderPriceRecalculation: { create: async ({ data }: any) => { const result = { id: `recalc-${saved.length}`, ...data }; saved.push(result); return result; } },
+    orderPriceRecalculation: { create: async ({ data }: any) => {
+      const result = { id: `recalc-${saved.length}`, createdAt: new Date('2026-12-02T10:00:00Z'), ...data };
+      saved.push(result);
+      return result;
+    } },
   };
-  const prisma: any = { orderReconciliation: { findUnique: async () => reconciliation }, $transaction: async (run: any) => run(tx) };
+  const prisma: any = {
+    order: {
+      findUnique: currentOrder,
+      findFirst: async () => ({ ...await currentOrder(), priceRecalculations: saved.slice(-1) }),
+    },
+    orderReconciliation: { findUnique: async () => reconciliation },
+    $transaction: async (run: any) => { state.beforeSave(); return run(tx); },
+  };
   const billing = new BillingService(prisma, {} as any, pricing);
-  return { billing, order, reconciliation, serviceConfig, saved, datedCalls, originalSnapshot, update: () => { step = '1'; rate = '3'; profit = '9'; serviceConfig.remoteFeeAmount = d(5); serviceConfig.supplier.carrier.fuelSurcharges[0].percent = d(10); serviceConfig.overweightRule.rules = validateRules([{ code: 'AHS_WEIGHT', enabled: true, formula: '{chargeable_weight} > 26.5', unit: 'PER_BOX', cost: '10.80', price: '37', levelPrices: { gold: '30' } }]); } };
+  return { billing, order, reconciliation, serviceConfig, saved, datedCalls, originalSnapshot, state, update: () => { step = '1'; rate = '3'; profit = '9'; serviceConfig.remoteFeeAmount = d(5); serviceConfig.supplier.carrier.fuelSurcharges[0].percent = d(10); serviceConfig.overweightRule.rules = validateRules([{ code: 'AHS_WEIGHT', enabled: true, formula: '{chargeable_weight} > 26.5', unit: 'PER_BOX', cost: '10.80', price: '37', levelPrices: { gold: '30' } }]); } };
 }
+
+test('待账单运单按下单箱数据和原日期重算，原预扣保留，收到发票后使用账单计价', async () => {
+  const f = fixture();
+  f.order.shipmentStatus = 'SUBMITTED';
+  f.order.feeStatus = 'PRECHARGED';
+  f.order.estimatedChargeableKg = new Prisma.Decimal('30.3');
+  f.order.prechargedAmount = new Prisma.Decimal('55.00');
+  f.order.supplierRouteSnapshot = { boxEstimatedChargeableKg: [{ boxNo: 'BOX-1', estimatedChargeableKg: '30.3' }] };
+  const before = await f.billing.recalculateBeforeInvoice('o', 'finance');
+  assert.equal(before.reconciliationId, null);
+  assert.equal(before.asOfDate.toISOString(), f.order.createdAt.toISOString());
+  assert.deepEqual(before.chargeableWeightsKg, ['30.500']);
+  assert.equal((before.quoteSnapshot as any).weightFreight, '61.00');
+  f.update();
+  const updated = await f.billing.recalculateBeforeInvoice('o', 'finance');
+  const quote = updated.quoteSnapshot as any;
+  assert.equal(quote.weightCalculation.basis, 'ORDER');
+  assert.deepEqual(updated.chargeableWeightsKg, ['31.000']);
+  assert.equal(quote.weightFreight, '93.00');
+  assert.equal(quote.serviceProfit, '9.00');
+  assert.equal(quote.fuelFee, '10.20');
+  assert.equal(quote.surchargePrice, '30.00');
+  assert.equal(updated.createdById, 'finance');
+  assert.equal(f.order.feeStatus, 'PRECHARGED');
+  assert.equal(f.order.boxes[0].finalChargeableWeightKg.toString(), '26.2');
+  assert.equal(f.order.feeLines[0].snapshot, f.originalSnapshot);
+  assert.ok(['fuel', 'cost', 'profit', 'level'].every(source => f.datedCalls.includes(source)));
+  const estimate = await f.billing.getReconciliationOrder('o');
+  assert.equal(estimate.reconciliation, null);
+  assert.equal(estimate.charges.receivable.total, updated.calculatedAmount.toString());
+  assert.equal(estimate.charges.deducted.total, '55.00');
+  assert.equal(estimate.canRecalculateBeforeInvoice, true);
+  assert.equal(estimate.preInvoiceRecalculatedAt, updated.createdAt);
+
+  f.order.feeStatus = 'RECONCILIATION_PENDING';
+  f.state.reconciliation = { ...f.reconciliation, recalculations: [] };
+  const invoiced = await f.billing.getReconciliationOrder('o');
+  assert.equal(invoiced.preInvoiceRecalculatedAt, undefined);
+  assert.equal(invoiced.canRecalculateBeforeInvoice, false);
+  assert.equal(invoiced.systemChargeableWeightKg, '27.000');
+  assert.equal((invoiced.quote as any).weightCalculation.basis, 'SUPPLIER_BILL');
+});
+
+test('待账单重算拒绝已退款、已取消及计算期间到达供应商账单的运单', async () => {
+  const f = fixture();
+  f.order.feeStatus = 'REFUNDED';
+  await assert.rejects(f.billing.recalculateBeforeInvoice('o', 'finance'), /待供应商账单/);
+  f.order.feeStatus = 'PRECHARGED';
+  f.order.shipmentStatus = 'CANCELLED';
+  await assert.rejects(f.billing.recalculateBeforeInvoice('o', 'finance'), /待供应商账单/);
+  f.order.shipmentStatus = 'SUBMITTED';
+  f.state.beforeSave = () => { f.state.reconciliation = f.reconciliation; };
+  await assert.rejects(f.billing.recalculateBeforeInvoice('o', 'finance'), /运单状态已变化/);
+  assert.equal(f.saved.length, 0);
+});
 
 test('更新配置后重算覆盖进位、成本、利润、燃油、偏远及等级附加费，固定使用精确下单时间', async () => {
   const f = fixture();

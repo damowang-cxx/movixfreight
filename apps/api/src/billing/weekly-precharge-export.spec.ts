@@ -18,7 +18,7 @@ function order(overrides: Partial<WeeklyPrechargeOrder> = {}): WeeklyPrechargeOr
   return {
     orderNo: 'ORD-1', carrierTrackingNumber: '000111', clientReference: '000222', createdAt: week.gte,
     currency: 'EUR', customer: { customerNo: 'CUS-1', username: '客户一' }, service: { name: 'FedEx' },
-    recipientCountryCode: 'DK', boxes: [{ weightKg: decimal('8'), lengthCm: decimal('40'), widthCm: decimal('40'), heightCm: decimal('20') }],
+    recipientCountryCode: 'DK', boxes: [{ boxNo: '0001', weightKg: decimal('8'), lengthCm: decimal('40'), widthCm: decimal('40'), heightCm: decimal('20') }],
     estimatedChargeableKg: decimal('5.1'), prechargedAmount: decimal('15.00'),
     feeLines: [
       fee('SUPPLIER_WEIGHT_FREIGHT', '8.01', { calculatedChargeableWeightsKg: ['2.5', '3.0'], cost: '内部费用' }),
@@ -54,7 +54,7 @@ test('原始预扣按票导出，附加费分别按实收增加列，未收取�
   assert.match(file.filename, /CUS-1-EUR-2025-12-29至2026-01-04\.xlsx$/);
   assert.deepEqual(rows[0], {
     '用户': '客户一', '系统运单号': 'ORD-1', '承运商运单号': '000111', '客户参考号': '000222', '服务类型': 'FedEx',
-    '收件人国家': 'DK', '收件人国家(中文)': '丹麦', '实重': 8, '体积(m³)': 0.032,
+    '收件人国家': 'DK', '收件人国家(中文)': '丹麦', '件数': 1, '实重': 8, '体积(m³)': 0.032, '箱号': '0001',
     '客户长度(CM)': 40, '客户宽度(CM)': 40, '客户高度(CM)': 20, '预估收费重(KG)': 5.5,
     '基础运费': 10, '燃油附加费': 1, '燃油费率': 0.3, '超长／超大尺寸附加费': 1.5, '偏远附加费': 2, '挂号费': 0.5,
     '币种': 'EUR', '应收总费用': 15, '下单时间': '2025-12-29 00:00:00',
@@ -65,8 +65,10 @@ test('原始预扣按票导出，附加费分别按实收增加列，未收取�
   assert.equal(rows[2]?.['应收总费用'], 26.01);
   assert.equal(sheet.C2?.t, 's');
   assert.equal(sheet.D2?.t, 's');
-  assert.equal(sheet.P2?.t, 'n');
-  assert.equal(sheet.P2?.w, '30%');
+  assert.equal(sheet.K2?.t, 's');
+  assert.equal(sheet.R2?.t, 'n');
+  assert.equal(sheet.R2?.w, '30%');
+  assert.equal(sheet['!merges'], undefined);
   const [header] = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
   assert.deepEqual(header, Object.keys(rows[0]!));
 });
@@ -74,27 +76,50 @@ test('原始预扣按票导出，附加费分别按实收增加列，未收取�
 test('历史预扣分项缺失时保留原金额和预估收费重，整份无附加费时省略附加费列', () => {
   const { sheet, rows, notes } = readSheet(buildWeeklyPrecharge([order({ feeLines: [], boxes: [] })], week, countries));
   const [headers] = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
-  assert.deepEqual(headers?.slice(15), ['燃油费率', '币种', '应收总费用', '下单时间']);
+  assert.deepEqual(headers?.slice(17), ['燃油费率', '币种', '应收总费用', '下单时间']);
   assert.ok(notes.some(([orderNo, reason]) => orderNo === 'ORD-1' && reason === '分项缺失'));
   assert.equal(rows[0]?.['基础运费'], undefined);
   assert.equal(rows[0]?.['燃油附加费'], undefined);
   assert.equal(rows[0]?.['燃油费率'], undefined);
   assert.equal(rows[0]?.['预估收费重(KG)'], 5.1);
+  assert.equal(rows[0]?.['件数'], undefined);
   assert.equal(rows[0]?.['实重'], undefined);
+  assert.equal(rows[0]?.['箱号'], undefined);
   assert.equal(rows[0]?.['应收总费用'], 15);
 });
 
-test('多箱实重与体积逐箱累加，尺寸保持同一箱序', () => {
+test('多件提单每箱一行，整票字段合并，后续运单和账单合计不受影响', () => {
   const shipment = order();
-  shipment.boxes.push({ weightKg: decimal('2.5'), lengthCm: decimal('20'), widthCm: decimal('30'), heightCm: decimal('10') });
-  shipment.feeLines = [fee('FUEL', '1.00', { percent: '12.3456' })];
-  const { rows, sheet } = readSheet(buildWeeklyPrecharge([shipment], week, countries));
-  assert.equal(rows[0]?.['实重'], 10.5);
-  assert.equal(rows[0]?.['体积(m³)'], 0.038);
-  assert.equal(rows[0]?.['客户长度(CM)'], '40 / 20');
-  assert.equal(rows[0]?.['客户宽度(CM)'], '40 / 30');
-  assert.equal(rows[0]?.['客户高度(CM)'], '20 / 10');
-  assert.equal(sheet.P2?.w, '12.3456%');
+  shipment.boxes.push(
+    { boxNo: '0002', weightKg: decimal('2.5'), lengthCm: decimal('20'), widthCm: decimal('30'), heightCm: decimal('10') },
+    { boxNo: '0003', weightKg: decimal('3.1'), lengthCm: decimal('30'), widthCm: decimal('20'), heightCm: decimal('22') },
+    { boxNo: '0004', weightKg: decimal('3.2'), lengthCm: decimal('31'), widthCm: decimal('20'), heightCm: decimal('21') },
+  );
+  shipment.feeLines = shipment.feeLines.map(line => line.feeType === 'FUEL' ? { ...line, snapshot: { percent: '12.3456' } } : line);
+  const { rows, sheet } = readSheet(buildWeeklyPrecharge([shipment, order({ orderNo: 'ORD-2' })], week, countries));
+  assert.equal(rows[0]?.['件数'], 4);
+  assert.equal(rows[0]?.['体积(m³)'], 0.06422);
+  assert.equal(rows[0]?.['应收总费用'], 15);
+  assert.equal(rows[0]?.['偏远附加费'], 2);
+  assert.deepEqual(rows.slice(0, 4).map(row => ['箱号', '实重', '客户长度(CM)', '客户宽度(CM)', '客户高度(CM)'].map(field => row[field])), [
+    ['0001', 8, 40, 40, 20],
+    ['0002', 2.5, 20, 30, 10],
+    ['0003', 3.1, 30, 20, 22],
+    ['0004', 3.2, 31, 20, 21],
+  ]);
+  for (const row of rows.slice(1, 4)) assert.equal(Object.keys(row).length, 5);
+  assert.equal(rows[4]?.['系统运单号'], 'ORD-2');
+  assert.equal(rows[4]?.['件数'], 1);
+  assert.equal(rows[5]?.['系统运单号'], '合计 2 票');
+  assert.equal(rows[5]?.['应收总费用'], 30);
+  assert.equal(sheet.R2?.w, '12.3456%');
+  const [headers] = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
+  const packageFields = new Set(['箱号', '实重', '客户长度(CM)', '客户宽度(CM)', '客户高度(CM)']);
+  const expectedMerges = headers!.flatMap((name, col) => packageFields.has(name) ? [] : [
+    { s: { r: 1, c: col }, e: { r: 4, c: col } },
+  ]);
+  assert.deepEqual(sheet['!merges'], expectedMerges);
+  assert.equal(sheet['!autofilter'], undefined);
 });
 
 test('自选历史范围按北京时间含首尾日，拒绝缺少、倒序或无效日期', () => {

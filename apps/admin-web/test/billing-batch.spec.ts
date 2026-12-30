@@ -78,6 +78,7 @@ test('勾选提单逐票重算，单票失败继续后续，成功金额取已�
       if (id === 'b') throw new Error('缺少每箱最终收费重');
       return { id: `saved-${id}`, calculatedAmount: '15.23', asOfDate: id === 'a' ? '2026-11-30T19:37:45.678Z' : '2026-12-01T09:15:00.000Z' };
     },
+    recalculateBeforeInvoice: async () => { throw new Error('不应调用预估重算'); },
     progress: items => progress.push(items), errorMessage: error => (error as Error).message,
   });
   assert.deepEqual(calls, ['load-a', 'recalculate-a', 'load-b', 'recalculate-b', 'load-c', 'recalculate-c']);
@@ -91,14 +92,20 @@ test('勾选提单逐票重算，单票失败继续后续，成功金额取已�
   assert.equal(progress[1][0].status, 'RUNNING');
 });
 
-test('批量重算重新检查取消与确认状态，不把报价预览误报为重算成功', async () => {
+test('批量重算区分待账单和待会计核对的运单，拒绝不可重算状态', async () => {
   const calls: string[] = [];
-  const results = await recalculateBillingOrdersSequentially(['cancelled', 'confirmed', 'missing', 'preview'].map(id => ({ id, orderNo: id })), {
-    load: async (id) => ({ order: { ...detail().order, shipmentStatus: id === 'cancelled' ? 'CANCELLED' : 'GENERATED' }, reconciliation: id === 'missing' ? null : { id, status: id === 'confirmed' ? 'CONFIRMED' : 'PENDING_FINANCE_CONFIRMATION' } }),
+  const results = await recalculateBillingOrdersSequentially(['cancelled', 'confirmed', 'missing', 'preview', 'estimate'].map(id => ({ id, orderNo: id })), {
+    load: async (id) => ({
+      order: { ...detail().order, shipmentStatus: id === 'cancelled' ? 'CANCELLED' : 'GENERATED' },
+      reconciliation: id === 'missing' || id === 'estimate' ? null : { id, status: id === 'confirmed' ? 'CONFIRMED' : 'PENDING_FINANCE_CONFIRMATION' },
+      canRecalculateBeforeInvoice: id === 'estimate',
+    }),
     recalculate: async (id) => { calls.push(id); return { quote: { total: '99.00' } }; },
+    recalculateBeforeInvoice: async (id) => { calls.push(id); return { id: 'estimate-1', calculatedAmount: '15.23', asOfDate: '2026-11-30T19:37:45.678Z' }; },
     progress: () => {}, errorMessage: error => (error as Error).message,
   });
-  assert.deepEqual(calls, ['preview']);
-  assert.ok(results.every(item => item.status === 'FAILED'));
+  assert.deepEqual(calls, ['preview', 'estimate']);
+  assert.deepEqual(results.map(item => item.status), ['FAILED', 'FAILED', 'FAILED', 'FAILED', 'SUCCEEDED']);
   assert.match(results[3].error!, /未收到已保存/);
+  assert.equal(results[4].calculatedAmount, '15.23');
 });

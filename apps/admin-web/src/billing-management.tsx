@@ -5,6 +5,7 @@ import { ReconciliationSummary } from './reconciliation-summary';
 import { useState } from 'react';
 import { Alert, Button, Card, Checkbox, Collapse, Descriptions, Divider, Drawer, Form, Grid, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, Upload, message } from 'antd';
 import { errorText } from './error-dialog';
+import { orderDateTime } from './order-list-filters';
 import { prepareBillingConfirmation, summarizeBillingConfirmations, recalculateBillingOrdersSequentially, type BillingConfirmation, type BillingRecalculationItem } from './billing-batch';
 
 type BillingContext = {
@@ -266,7 +267,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const [detail, setDetail] = useState<any>(null);
   const [opening, setOpening] = useState('');
   const [busy, setBusy] = useState(false);
-  const [action, setAction] = useState<'recalculate' | 'confirm' | 'reopen' | null>(null);
+  const [action, setAction] = useState<'recalculate' | 'estimate' | 'confirm' | 'reopen' | null>(null);
   const [status, setStatus] = useState('ALL');
   const [search, setSearch] = useState('');
   const [customerId, setCustomerId] = useState<string>();
@@ -290,24 +291,33 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
   const quote = detail?.quote;
   const surchargeRows = billingSurchargeRows(quote, feeBreakdown?.items);
   const weightCalculation = quote?.weightCalculation;
-  const hasWeightDetail = ['BILL_AND_CURRENT_SERVICE', 'SUPPLIER_BILL'].includes(weightCalculation?.basis);
+  const hasWeightDetail = ['BILL_AND_CURRENT_SERVICE', 'SUPPLIER_BILL'].includes(weightCalculation?.basis)
+    || (Boolean(detail?.preInvoiceRecalculatedAt) && weightCalculation?.basis === 'ORDER');
   const costWarning = detail?.cost?.baseReview?.anomaly || feeBreakdown?.hasMissingAmounts
     || feeBreakdown?.items.some((item: any) => item.category === 'UNKNOWN');
   const pending = reconciliation?.status === 'PENDING_FINANCE_CONFIRMATION';
+  const estimateAllowed = Boolean(order && detail.canRecalculateBeforeInvoice);
   const confirmationDifference = /^\d+(\.\d{1,2})?$/.test(finalReceivable ?? '')
     ? (Math.round(Number(finalReceivable) * 100) - Math.round(Number(order?.prechargedAmount ?? 0) * 100)) / 100 : null;
 
   const load = async (id: string) => setDetail(await (await request(`/admin/v1/billing/reconciliation-orders/${id}`)).json());
+  const recalculateBeforeInvoice = async (id: string) =>
+    (await request(`/admin/v1/billing/reconciliation-orders/${id}/recalculate`, { method: 'POST' })).json();
   const open = async (id: string, nextAction?: 'reopen') => {
     setOpening(id);
     try { await load(id); if (nextAction) setAction(nextAction); } catch (error) { notice.error(errorText(error)); } finally { setOpening(''); }
   };
   const submit = async (value: any) => {
-    if (!action || !reconciliation) return;
+    if (!action || !order || busy || (action !== 'estimate' && !reconciliation)) return;
     setBusy(true);
     try {
-      await request(`${reconciliationPath}/${reconciliation.id}/${action}`, { method: 'POST', body: JSON.stringify(value) });
-      notice.success(action === 'recalculate' ? '已保存重算结果' : action === 'reopen' ? '已撤销上次结算，打回待会计核对' : '会计已确认，账单已出账');
+      if (action === 'estimate') {
+        await recalculateBeforeInvoice(order.id);
+      } else {
+        await request(`${reconciliationPath}/${reconciliation.id}/${action}`, { method: 'POST', body: JSON.stringify(value) });
+      }
+      notice.success(action === 'estimate' ? '已保存预估重算结果' : action === 'recalculate' ? '已保存重算结果'
+        : action === 'reopen' ? '已撤销上次结算，打回待会计核对' : '会计已确认，账单已出账');
       setAction(null);
       await load(order.id);
       await refresh();
@@ -328,7 +338,10 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       .map((item: any) => [item[field].id, { value: item[field].id, label: item[field][label] }])).values(),
   ];
   const confirmableRows = rows.filter((item: any) => item.status === 'PENDING_FINANCE_CONFIRMATION' && item.reconciliationId);
-  const selectedRows = confirmableRows.filter((item: any) => selectedKeys.includes(item.id));
+  const canRecalculate = (item: any) => item.canRecalculateBeforeInvoice || (item.status === 'PENDING_FINANCE_CONFIRMATION' && item.reconciliationId);
+  const recalculableRows = rows.filter(canRecalculate);
+  const selectedRows = recalculableRows.filter((item: any) => selectedKeys.includes(item.id));
+  const selectedConfirmableRows = confirmableRows.filter((item: any) => selectedKeys.includes(item.id));
   const exportCustomerBill = async (values: Record<string, string>) => {
     setExportBusy(true);
     try {
@@ -351,6 +364,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       const results = await recalculateBillingOrdersSequentially(selectedRows, {
         load: async (id) => (await request(`/admin/v1/billing/reconciliation-orders/${id}`)).json(),
         recalculate: async (id) => (await request(`${reconciliationPath}/${id}/recalculate`, { method: 'POST', body: '{}' })).json(),
+        recalculateBeforeInvoice,
         progress: setRecalculationBatch,
         errorMessage: errorText,
       });
@@ -453,19 +467,19 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       </div>
       <Space wrap className="billing-actions">
         <Button disabled={!selectedRows.length || busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => void recalculateSelected()}>批量重算（{selectedRows.length}）</Button>
-        <Button type="primary" disabled={!selectedRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedRows)}>批量确认（{selectedRows.length}）</Button>
+        <Button type="primary" disabled={!selectedConfirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedConfirmableRows)}>批量确认（{selectedConfirmableRows.length}）</Button>
         <Button disabled={!confirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(confirmableRows)}>全部确认（{confirmableRows.length}）</Button>
         <Typography.Text type="secondary">全部确认包含当前筛选结果中的所有待核对账单。</Typography.Text>
       </Space>
     </div>
-    <Typography.Paragraph type="secondary" className="billing-help">重算按下单时间匹配最新配置中的价格和客户等级。会计确认后执行补扣或退款。</Typography.Paragraph>
+    <Typography.Paragraph type="secondary" className="billing-help">重算按下单时间匹配价格和客户等级。待供应商账单的运单可按下单数据重算预估费用，账单到达并经会计确认后结算。</Typography.Paragraph>
     <Table className="billing-orders" rowKey="id" dataSource={rows} scroll={sm ? { x: 940 } : undefined} pagination={{ pageSize: 15 }}
       rowSelection={{
         fixed: true, columnWidth: 46, selectedRowKeys: selectedRows.map((item: any) => item.id), preserveSelectedRowKeys: true,
         onChange: (keys) => setSelectedKeys(keys.map(String)),
-        getCheckboxProps: (item: any) => ({ disabled: busy || Boolean(batch) || item.status !== 'PENDING_FINANCE_CONFIRMATION' || !item.reconciliationId }),
+        getCheckboxProps: (item: any) => ({ disabled: busy || Boolean(batch) || !canRecalculate(item) }),
         selections: [
-          { key: 'filtered', text: '全选筛选结果', onSelect: () => setSelectedKeys(confirmableRows.map((item: any) => item.id)) },
+          { key: 'filtered', text: '全选可重算的筛选结果', onSelect: () => setSelectedKeys(recalculableRows.map((item: any) => item.id)) },
           { key: 'clear', text: '清空选择', onSelect: () => setSelectedKeys([]) },
         ],
       }} columns={[
@@ -508,7 +522,7 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     <Modal open={Boolean(recalculationBatch)} width={900} title={recalculating ? '正在批量重算' : '批量重算结果'}
       closable={!recalculating} maskClosable={false} keyboard={!recalculating} onCancel={() => { if (!recalculating) setRecalculationBatch(null); }}
       footer={<Button type="primary" disabled={recalculating} onClick={() => setRecalculationBatch(null)}>完成</Button>}>
-      <Typography.Paragraph>成功 {recalculationBatch?.filter((item) => item.status === 'SUCCEEDED').length ?? 0} 票，失败 {recalculationBatch?.filter((item) => item.status === 'FAILED').length ?? 0} 票。每票按原始下单时间重算，不调整客户余额；缺少数据的提单请进入详情补充后重试。</Typography.Paragraph>
+      <Typography.Paragraph>成功 {recalculationBatch?.filter((item) => item.status === 'SUCCEEDED').length ?? 0} 票，失败 {recalculationBatch?.filter((item) => item.status === 'FAILED').length ?? 0} 票。每票按原下单时间重算，账户余额保留。失败原因见下方，可核实对应数据或价格配置后重试。</Typography.Paragraph>
       <Table rowKey="orderId" size="small" dataSource={recalculationBatch ?? []} pagination={{ pageSize: 15 }} scroll={{ x: 700 }} columns={[
         { title: '承运商运单号 / 订单号', render: (_, item) => item.trackingNumber ?? item.orderNo },
         { title: '计费时间（下单时间）', dataIndex: 'asOfDate', render: (v) => v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—' },
@@ -561,10 +575,11 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
       extra={pending && <Space>
         <Button disabled={busy} onClick={() => setAction('recalculate')}>重算费用</Button>
         <Button disabled={busy} type="primary" onClick={() => { confirmForm.resetFields(); confirmForm.setFieldsValue({ finalReceivableAmount: quote?.total, expectedCalculatedAmount: quote?.total }); setAction('confirm'); }}>会计确认</Button>
-      </Space> || (reconciliation?.status === 'CONFIRMED' && <Button danger disabled={busy || Boolean(batch)} onClick={() => setAction('reopen')}>打回重审</Button>)}>
+      </Space> || (estimateAllowed && <Button type="primary" disabled={busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => setAction('estimate')}>重算预估费用</Button>)
+        || (reconciliation?.status === 'CONFIRMED' && <Button danger disabled={busy || Boolean(batch)} onClick={() => setAction('reopen')}>打回重审</Button>)}>
       {order && <div key={order.id} className="reconciliation-body">
         <ReconciliationSummary order={order} charges={detail.charges} status={reconciliation?.status}
-          source={source} quoteError={detail.quoteError} />
+          source={source} quoteError={detail.quoteError} preInvoiceRecalculatedAt={detail.preInvoiceRecalculatedAt} />
 
         <section className="reconciliation-section">
           <h3>重量与成本核对
@@ -659,6 +674,12 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
         ]} />}
       </div>}
     </Drawer>
+    <Modal open={action === 'estimate'} title="重算预估费用" zIndex={1200} okText="重算并保存" cancelText="取消"
+      confirmLoading={busy} closable={!busy} maskClosable={!busy} keyboard={!busy}
+      onCancel={() => { if (!busy) setAction(null); }} onOk={() => void submit({})}>
+      <Typography.Paragraph>计费时间为原下单时间（北京）{orderDateTime(order?.createdAt)}。使用下单时的收费重和箱货数据，按该时点生效的成本、利润、燃油费和附加费配置重算。</Typography.Paragraph>
+      <Typography.Paragraph type="secondary">结果作为预估保存，原预扣和账户余额保留。收到供应商账单后仍按账单核对结算。</Typography.Paragraph>
+    </Modal>
     <Modal open={action === 'recalculate'} destroyOnHidden title="按当前服务配置重算" zIndex={1200} footer={null} onCancel={() => { if (!busy) setAction(null); }}>
       {order && <Form key={order.id} layout="vertical" initialValues={{
         boxes: order.boxes.map((box: any, index: number) => ({ boxId: box.id, finalChargeableWeightKg: quote?.weightCalculation?.supplierPackageChargeableWeightsKg?.[index] ?? box.finalChargeableWeightKg })),

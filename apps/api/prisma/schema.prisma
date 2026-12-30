@@ -948,7 +948,7 @@ model OrderReconciliation {
 
 model OrderPriceRecalculation {
   id                    String              @id @default(cuid())
-  reconciliationId      String
+  reconciliationId      String?
   orderId               String
   asOfDate              DateTime
   calculatedAmount      Decimal             @db.Decimal(18, 2)
@@ -956,7 +956,7 @@ model OrderPriceRecalculation {
   quoteSnapshot         Json
   createdById           String?
   createdAt             DateTime            @default(now())
-  reconciliation        OrderReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Restrict)
+  reconciliation        OrderReconciliation? @relation(fields: [reconciliationId], references: [id], onDelete: Restrict)
   order                 Order               @relation(fields: [orderId], references: [id], onDelete: Restrict)
 
   @@index([reconciliationId, createdAt])
