@@ -7,20 +7,34 @@ import 'antd/dist/reset.css';
 import './styles.css';
 import { AdminApp } from './admin-app';
 
+const primary = '#25535e';
+const panel = '#f5f8f7';
+const edge = '#b7cbce';
+const workspace = '#e0e9e9';
+const sidebar = '#bdcfd1';
+const selected = '#a8c2c5';
+const tableHead = '#cfddde';
+const heading = '#192f37';
+const muted = '#415b62';
+
 const adminTheme: ThemeConfig = {
   token: {
-    colorPrimary: '#1762c7',
-    colorInfo: '#1762c7',
+    colorPrimary: primary,
+    colorInfo: primary,
     colorSuccess: '#087859',
     colorWarning: '#b95a09',
     colorError: '#c53740',
-    colorText: '#18334c',
-    colorTextHeading: '#102b45',
-    colorTextSecondary: '#586e83',
-    colorBorder: '#cdd9e5',
-    colorBorderSecondary: '#e1e9f1',
-    colorBgLayout: '#f1f5fa',
-    colorBgMask: 'rgba(10, 30, 52, 0.42)',
+    colorText: heading,
+    colorTextHeading: heading,
+    colorTextSecondary: muted,
+    colorTextPlaceholder: '#526c72',
+    colorBorder: '#a3b8bb',
+    colorBorderSecondary: '#d5e0e0',
+    colorBgBase: panel,
+    colorBgContainer: panel,
+    colorBgElevated: panel,
+    colorBgLayout: workspace,
+    colorBgMask: 'rgba(21, 43, 51, 0.40)',
     fontFamily: '"Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
     fontSizeHeading2: 22,
     borderRadius: 7,
@@ -28,19 +42,20 @@ const adminTheme: ThemeConfig = {
   },
   components: {
     Menu: {
-      darkItemBg: '#102b45', darkSubMenuItemBg: '#0c243b',
-      darkItemColor: '#c8d8e9', darkItemHoverBg: '#1b3a57', darkItemSelectedBg: '#1a5eae',
-      itemHeight: 42, itemMarginBlock: 4, itemBorderRadius: 7, iconSize: 17,
+      itemBg: sidebar, subMenuItemBg: sidebar, popupBg: sidebar,
+      itemColor: '#314d55', itemHoverColor: heading, itemSelectedColor: '#173b44',
+      itemHoverBg: '#b2c8ca', itemActiveBg: selected, itemSelectedBg: selected,
+      itemHeight: 40, itemMarginBlock: 4, itemBorderRadius: 6, iconSize: 16,
     },
     Table: {
-      headerBg: '#f2f6fa', headerColor: '#405973', headerSplitColor: 'transparent',
-      rowHoverBg: '#f6faff', rowSelectedBg: '#eaf3ff', rowSelectedHoverBg: '#e1eeff',
+      headerBg: tableHead, headerColor: '#2a4b53', headerSplitColor: 'transparent',
+      rowHoverBg: '#e5eeee', rowSelectedBg: '#deebeb', rowSelectedHoverBg: '#d5e6e6',
       cellPaddingBlock: 12, cellPaddingInline: 14, cellPaddingBlockSM: 9, cellPaddingInlineSM: 12,
     },
     Button: { primaryShadow: 'none', defaultShadow: 'none', fontWeight: 500 },
     Card: { headerHeight: 48, headerFontSize: 16, bodyPadding: 20 },
-    Form: { labelColor: '#405973', itemMarginBottom: 18 },
-    Collapse: { headerBg: '#f7f9fc' },
+    Form: { labelColor: muted, itemMarginBottom: 18 },
+    Collapse: { headerBg: '#d7e4e5', colorBorder: edge },
     Modal: { titleFontSize: 18 },
   },
 };

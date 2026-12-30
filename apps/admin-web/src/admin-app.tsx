@@ -195,7 +195,7 @@ export function AdminApp() {
   const accountMenu = { items: [{ key: 'settings', label: '系统设置', onClick: () => open('system-settings') }, { type: 'divider' as const }, { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', onClick: logout }] };
   const navigation = (collapsed: boolean) => <>
     <Brand />
-    <Menu theme="dark" mode="inline" inlineCollapsed={collapsed} inlineIndent={18}
+    <Menu mode="inline" inlineCollapsed={collapsed} inlineIndent={18}
       items={menuItems} selectedKeys={[active]} className="admin-menu"
       onClick={({ key }) => { setMobileNavigation(false); open(String(key)); }} />
   </>;

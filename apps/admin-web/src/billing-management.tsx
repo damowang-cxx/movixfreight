@@ -432,30 +432,32 @@ export function ReconciliationManagement({ data, request, refresh }: BillingCont
     },
   ] : [];
 
-  return <section className="workspace-panel">
+  return <section className="workspace-panel reconciliation-panel">
     {noticeHolder}
     <div className="billing-page-title">
       <Typography.Title level={2}>订单对账</Typography.Title>
       <Button icon={<DownloadOutlined />} disabled={busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => { exportForm.resetFields(); exportForm.setFieldsValue({ customerId, dateField: 'ORDER', timeZone: 'Asia/Shanghai' }); setExportOpen(true); }}>导出客户账单</Button>
     </div>
-    <div className="billing-search">
-      <Input.Search allowClear placeholder="搜索运单号、订单号或客户" value={search} disabled={Boolean(batch)} onChange={(event) => { setSearch(event.target.value); setSelectedKeys([]); }} />
-      <Select aria-label="按客户筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部客户"
-        value={customerId} disabled={Boolean(batch)} options={filterOptions('customer', 'username')} onChange={(value) => { setCustomerId(value); setSelectedKeys([]); }} />
-      <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务"
-        value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
-      <Select aria-label="按状态筛选账单" value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
-        { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待供应商账单' },
-        { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '基础运费异常' },
-        { value: 'CONFIRMED', label: '已出账' },
-      ]} />
+    <div className="billing-controls">
+      <div className="billing-search">
+        <Input.Search allowClear placeholder="搜索运单号、订单号或客户" value={search} disabled={Boolean(batch)} onChange={(event) => { setSearch(event.target.value); setSelectedKeys([]); }} />
+        <Select aria-label="按客户筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部客户"
+          value={customerId} disabled={Boolean(batch)} options={filterOptions('customer', 'username')} onChange={(value) => { setCustomerId(value); setSelectedKeys([]); }} />
+        <Select aria-label="按服务筛选账单" allowClear showSearch optionFilterProp="label" placeholder="全部服务"
+          value={serviceId} disabled={Boolean(batch)} options={filterOptions('service', 'name')} onChange={(value) => { setServiceId(value); setSelectedKeys([]); }} />
+        <Select aria-label="按状态筛选账单" value={status} disabled={Boolean(batch)} onChange={(value) => { setStatus(value); setSelectedKeys([]); }} options={[
+          { value: 'ALL', label: '全部订单' }, { value: 'AWAITING_INVOICE', label: '待供应商账单' },
+          { value: 'PENDING_FINANCE_CONFIRMATION', label: '待会计核对' }, { value: 'DIFFERENCE', label: '基础运费异常' },
+          { value: 'CONFIRMED', label: '已出账' },
+        ]} />
+      </div>
+      <Space wrap className="billing-actions">
+        <Button disabled={!selectedRows.length || busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => void recalculateSelected()}>批量重算（{selectedRows.length}）</Button>
+        <Button type="primary" disabled={!selectedRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedRows)}>批量确认（{selectedRows.length}）</Button>
+        <Button disabled={!confirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(confirmableRows)}>全部确认（{confirmableRows.length}）</Button>
+        <Typography.Text type="secondary">全部确认包含当前筛选结果中的所有待核对账单。</Typography.Text>
+      </Space>
     </div>
-    <Space wrap className="billing-actions">
-      <Button disabled={!selectedRows.length || busy || Boolean(batch) || Boolean(recalculationBatch)} onClick={() => void recalculateSelected()}>批量重算（{selectedRows.length}）</Button>
-      <Button type="primary" disabled={!selectedRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(selectedRows)}>批量确认（{selectedRows.length}）</Button>
-      <Button disabled={!confirmableRows.length || busy || Boolean(batch)} onClick={() => void prepareBatch(confirmableRows)}>全部确认（{confirmableRows.length}）</Button>
-      <Typography.Text type="secondary">全部确认包含当前筛选结果中的所有待核对账单。</Typography.Text>
-    </Space>
     <Typography.Paragraph type="secondary" className="billing-help">重算按下单时间匹配最新配置中的价格和客户等级。会计确认后执行补扣或退款。</Typography.Paragraph>
     <Table className="billing-orders" rowKey="id" dataSource={rows} scroll={sm ? { x: 940 } : undefined} pagination={{ pageSize: 15 }}
       rowSelection={{

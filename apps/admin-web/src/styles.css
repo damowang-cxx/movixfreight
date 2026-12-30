@@ -1,11 +1,17 @@
 :root {
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --navy: #102b45;
-  --ink: #18334c;
-  --muted: #586e83;
-  --blue: #1762c7;
-  --edge: #e1e9f1;
-  --surface: #f1f5fa;
+  --ink: #192f37;
+  --muted: #415b62;
+  --primary: #25535e;
+  --edge: #b7cbce;
+  --row-edge: #d5e0e0;
+  --surface: #e0e9e9;
+  --panel: #f5f8f7;
+  --controls: #d7e4e5;
+  --table-head: #cfddde;
+  --sidebar: #bdcfd1;
+  --topbar: #d0dedf;
+  --tab-active: #b9ced1;
   --positive: #087859;
   --attention: #a44c06;
   color: var(--ink);
@@ -13,18 +19,20 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; }
-button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .admin-layout { min-height: 100vh; }
 .admin-layout .admin-sider {
   position: sticky;
   top: 0;
   height: 100vh;
-  background: var(--navy);
+  background: var(--sidebar);
+  box-shadow: inset -1px 0 #a9bec0;
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: #42617d transparent;
+  scrollbar-color: #8ca8ac transparent;
 }
-.brand { display: flex; align-items: center; gap: 12px; height: 72px; padding: 0 22px; color: #fff; white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 11px; height: 62px; padding: 0 4px; margin-inline: 18px; color: #1c3e47; white-space: nowrap; }
+.admin-sider .brand, .compact-navigation .brand { border-bottom: 1px solid #a7bcbf; }
 .brand-mark {
   display: grid;
   place-items: center;
@@ -32,21 +40,43 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   height: 32px;
   flex-shrink: 0;
   border-radius: 6px;
-  background: #48ddda;
-  color: #0b2946;
+  background: var(--primary);
+  color: #eef6f6;
   font: 900 23px/1 "Arial Black", sans-serif;
   transform: skewX(-9deg);
 }
-.brand-name { font-size: 16px; font-weight: 800; letter-spacing: .6px; overflow: hidden; }
-.brand-name span { color: #c1d0e0; font-size: 12px; letter-spacing: 1px; font-weight: 600; }
-.admin-menu.ant-menu { padding: 8px; border-inline-end: none; }
-.admin-menu .ant-menu-sub.ant-menu-inline { border-radius: 7px; padding-block: 2px; }
-.admin-menu .ant-menu-sub .ant-menu-item-selected { box-shadow: inset 3px 0 #54dcd7; }
+.brand-name { font-size: 14px; font-weight: 750; letter-spacing: .055em; overflow: hidden; }
+.brand-name span { font-size: 12px; letter-spacing: .07em; }
+.admin-menu.ant-menu { padding: 16px 8px; border-inline-end: none; }
+.admin-menu .ant-menu-sub.ant-menu-inline { position: relative; padding-block: 2px; }
+.admin-menu.ant-menu .ant-menu-sub.ant-menu-inline::before {
+  content: "";
+  position: absolute;
+  inset-block: 5px;
+  inset-inline-start: 22px;
+  border-inline-start: 1px solid #93aeb2;
+  pointer-events: none;
+}
+.admin-menu .ant-menu-sub.ant-menu-inline .ant-menu-item { margin-inline-start: 30px; width: calc(100% - 34px); padding-inline-start: 22px !important; }
+.admin-menu .ant-menu-sub.ant-menu-inline .ant-menu-item-selected::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 10px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--primary);
+  transform: translateY(-50%);
+}
 .admin-menu .ant-menu-title-content { font-weight: 500; }
-.admin-sider.ant-layout-sider-collapsed .brand { padding: 0; justify-content: center; }
+.admin-menu .ant-menu-item-selected .ant-menu-title-content,
+.admin-menu .ant-menu-submenu-selected > .ant-menu-submenu-title .ant-menu-title-content { font-weight: 650; }
+.admin-sider.ant-layout-sider-collapsed .brand { padding: 0; margin-inline: 10px; justify-content: center; }
 .admin-sider.ant-layout-sider-collapsed .brand-name { display: none; }
 .admin-sider.ant-layout-sider-collapsed .admin-menu { padding-inline: 0; }
-.compact-navigation .ant-drawer-body { padding: 0; background: var(--navy); }
+.compact-navigation .ant-drawer-header { background: var(--topbar); }
+.compact-navigation .ant-drawer-body { padding: 0; background: var(--sidebar); }
 .admin-layout .system-header {
   position: sticky;
   top: 0;
@@ -54,35 +84,33 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   display: flex;
   align-items: center;
   gap: 14px;
-  height: 58px;
+  height: 62px;
   line-height: normal;
   padding: 0 18px;
-  background: #fff;
+  background: var(--topbar);
   border-bottom: 1px solid var(--edge);
 }
 .system-header .sider-toggle, .system-header .mobile-toggle { color: var(--muted); font-size: 17px; flex: none; }
 .system-header .mobile-toggle { display: none; }
-.tab-strip { display: flex; flex: 1; align-self: stretch; min-width: 0; gap: 6px; overflow-x: auto; scrollbar-width: thin; }
-.workspace-tab { display: flex; align-items: center; position: relative; flex: none; color: var(--muted); }
+.tab-strip { display: flex; flex: 1; align-self: stretch; align-items: center; min-width: 0; gap: 6px; overflow-x: auto; scrollbar-width: thin; }
+.workspace-tab { display: flex; align-items: center; flex: none; height: 36px; border-radius: 6px; color: var(--muted); }
 .workspace-tab button, .home-links button { cursor: pointer; border: 0; background: transparent; color: inherit; font: inherit; }
 .workspace-tab button { display: flex; align-items: center; gap: 8px; height: 100%; padding: 0 12px; white-space: nowrap; }
-.workspace-tab.active { color: var(--blue); font-weight: 600; }
-.workspace-tab.active::after { content: ""; position: absolute; inset: auto 6px 0; height: 3px; border-radius: 3px 3px 0 0; background: currentColor; }
+.workspace-tab.active { color: #1d414a; background: var(--tab-active); font-weight: 650; }
+.workspace-tab:not(.active):hover { background: #c3d6d7; }
 .workspace-tab .tab-close { margin: 0 8px 0 -6px; height: 21px; font-size: 10px; padding: 0 5px; border-radius: 5px; }
-.workspace-tab button:hover { color: var(--blue); }
-.workspace-tab .tab-close:hover { background: #eaf2fc; }
+.workspace-tab .tab-close:hover { background: #a8c2c5; }
 .system-header .account-toggle { padding: 4px 8px; height: 40px; flex-shrink: 0; }
-.account-toggle .ant-avatar { background: #dbeafc; color: #164d97; font-weight: 700; }
+.account-toggle .ant-avatar { background: var(--tab-active); color: #1f4752; font-weight: 700; }
 .account-toggle .anticon-down { font-size: 11px; color: var(--muted); }
 .account-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
-.workspace-content { padding: clamp(16px, 1.8vw, 30px); }
-.workspace-panel, .workspace-home {
+.workspace-content { padding: clamp(16px, 2.15vw, 30px); }
+.workspace-panel {
   min-width: 0;
   padding: 24px;
-  background: #fff;
+  background: var(--panel);
   border: 1px solid var(--edge);
   border-radius: 12px;
-  box-shadow: 0 3px 10px rgba(16, 43, 69, .035);
 }
 .workspace-panel > h2.ant-typography, .billing-page-title h2.ant-typography { margin-top: 0; margin-bottom: 16px; font-size: 22px; }
 .workspace-panel:not(.order-list-panel) > h2.ant-typography + .ant-typography-secondary { margin-top: -6px; }
@@ -91,8 +119,11 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .workspace-panel .ant-table-content, .ant-drawer .ant-table-content { scrollbar-width: thin; }
 .workspace-content .ant-form-item-label > label { font-weight: 500; }
 .workspace-panel .ant-tag, .ant-drawer .ant-tag { font-weight: 500; border-radius: 5px; }
+:is(.admin-layout, .reconciliation-drawer) :is(.ant-tag-blue, .ant-tag-processing) { color: #245763; background: #dcebee; border-color: #acc9ce; }
+:is(.admin-layout, .reconciliation-drawer) :is(.ant-tag-green, .ant-tag-success) { color: #225b42; background: #e0eee6; border-color: #accbb9; }
+:is(.admin-layout, .reconciliation-drawer) .ant-tag-borderless { border-color: transparent; }
 .ant-drawer .ant-drawer-title { font-size: 17px; }
-.workspace-home { overflow: hidden; padding: 0; }
+.workspace-home { min-width: 0; }
 .port-banner {
   display: flex;
   flex-direction: column;
@@ -100,18 +131,20 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   justify-content: center;
   min-height: clamp(250px, 29vw, 430px);
   padding: clamp(26px, 4vw, 72px);
-  background: linear-gradient(90deg, #092b49e6, #0b315689 36%, transparent 72%), url('./freight-harbour.webp') center 48% / cover;
+  background: linear-gradient(90deg, #1d424ddd, #244b56a6 41%, transparent 76%), url('./freight-harbour.webp') center 48% / cover;
+  border: 1px solid #75979e;
+  border-radius: 12px;
   color: #fff;
 }
 .port-banner h1.ant-typography { margin: 0 0 10px; font-size: clamp(26px, 3vw, 42px); color: inherit; letter-spacing: .03em; }
-.port-banner p { margin: 0; color: #e0edf8; font-size: 15px; }
+.port-banner p { margin: 0; color: #e7f0f0; font-size: 15px; }
 .connection-status { display: flex; align-items: center; gap: 9px; margin-top: 32px; font-size: 13px; }
 .connection-status span { height: 8px; width: 8px; border-radius: 50%; background: #ffc577; }
 .connection-status .connected { background: #50e9ba; }
-.home-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 14px; }
-.home-links button { display: flex; gap: 14px; align-items: center; padding: 20px; font-weight: 600; text-align: left; border-radius: 8px; }
-.home-links button:hover { color: var(--blue); background: #f1f7ff; }
-.home-links button .anticon:first-child { color: var(--blue); font-size: 22px; }
+.home-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; margin-top: 16px; }
+.home-links button { display: flex; gap: 14px; align-items: center; padding: 16px; font-weight: 650; text-align: left; border-radius: 8px; border: 1px solid var(--edge); background: var(--topbar); color: #234650; }
+.home-links button:hover { color: var(--primary); background: var(--tab-active); }
+.home-links button .anticon:first-child { color: var(--primary); font-size: 19px; }
 .home-links .anticon-arrow-right { margin-left: auto; color: var(--muted); }
 .status-alert { margin: 20px 0; }
 .shipment-manifest { margin-top: 22px; padding: 18px; border: 1px solid #dce7ef; border-radius: 12px; background: linear-gradient(135deg, #fafdff, #f2f8fb); }
@@ -120,12 +153,12 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .shipment-manifest__serial { color: #1a6b80; font-size: 12px; font-weight: 800; letter-spacing: 1px; }
 .declaration-row { margin-bottom: 10px; padding: 12px 12px 2px; border-left: 3px solid #44aeb9; background: #fff; }
 .manifest-summary { margin-top: 20px; padding: 14px 18px; border-left: 3px solid #197e9b; background: #f0f8fb; color: #476473; }
-.order-filter { margin: 14px 0 20px; padding: 14px; background: #f7fafc; border: 1px solid #e8eef4; border-radius: 10px; }
-.order-list-panel { padding: 24px; }
-.order-list-panel > h2.ant-typography { margin-bottom: 2px; font-size: 22px; }
+.order-filter { margin: 14px 0 20px; padding: 14px; background: var(--controls); border: 1px solid var(--edge); border-radius: 10px; }
+.workspace-panel.order-list-panel, .workspace-panel.reconciliation-panel { padding: 0; background: transparent; border: 0; }
+.order-list-panel > h2.ant-typography { margin-bottom: 4px; font-size: 26px; }
 .order-list-panel > .ant-typography { margin-bottom: 10px; font-size: 12px; }
 .tracking-list-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.tracking-list-cell small { color: #718293; font-size: 11px; white-space: nowrap; }
+.tracking-list-cell small { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .tracking-package { width: 100%; padding: 12px 14px; border: 1px solid #d9e6ed; border-radius: 8px; background: #f8fbfc; }
 .tracking-events { margin: 12px 0 0 8px; padding-left: 15px; border-left: 2px solid #8bb6c8; }
 .tracking-event { position: relative; display: grid; grid-template-columns: 145px minmax(0, 1fr); gap: 12px; padding: 0 0 15px; font-size: 12px; }
@@ -134,25 +167,26 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .tracking-event small { display: block; margin-top: 2px; }
 .order-list-panel .order-filter { margin: 10px 0 14px; padding: 10px; }
 .order-list-panel .order-filter .ant-input, .order-list-panel .order-filter .ant-select-selector, .order-list-panel .order-filter .ant-btn { font-size: 12px; }
-.order-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; padding: 10px 14px; border: 1px solid #dbe8ef; border-radius: 10px; background: #f5fafc; }
+.order-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; padding: 10px 14px; border: 1px solid var(--edge); border-radius: 10px; background: var(--controls); }
 .order-batch-bar .ant-typography { margin: 0; font-size: 12px; }
 @media (max-width: 700px) { .order-batch-bar { align-items: flex-start; flex-direction: column; } }
-.order-list-table { overflow: hidden; border: 1px solid #e3ebf2; border-radius: 10px; background: #fff; }
+.order-list-table, .billing-orders { overflow: hidden; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); }
+.order-list-table .ant-pagination, .billing-orders .ant-pagination { padding-inline: 12px; }
 .order-list-table .ant-table { font-size: 12px; }
 .order-list-table .ant-table-container { border-inline: 0 !important; border-start-start-radius: 10px !important; border-start-end-radius: 10px !important; }
 .order-list-table .ant-table-container table { table-layout: fixed !important; }
-.order-list-table .ant-table-content { scrollbar-color: #afc3d1 #f3f7fa; scrollbar-width: thin; }
+.order-list-table .ant-table-content { scrollbar-color: #9fb5b8 var(--panel); scrollbar-width: thin; }
 .order-list-table .ant-table-content::-webkit-scrollbar { height: 10px; }
-.order-list-table .ant-table-content::-webkit-scrollbar-track { background: #f3f7fa; }
-.order-list-table .ant-table-content::-webkit-scrollbar-thumb { border: 2px solid #f3f7fa; border-radius: 8px; background: #afc3d1; }
-.order-list-table .ant-table-thead > tr > th { padding: 8px 9px !important; color: #557087; font-size: 11px; font-weight: 700; letter-spacing: .15px; white-space: nowrap; }
+.order-list-table .ant-table-content::-webkit-scrollbar-track { background: var(--panel); }
+.order-list-table .ant-table-content::-webkit-scrollbar-thumb { border: 2px solid var(--panel); border-radius: 8px; background: #9fb5b8; }
+.order-list-table .ant-table-thead > tr > th { padding: 8px 9px !important; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .15px; white-space: nowrap; }
 .order-list-table .ant-table-tbody > tr > td { overflow: hidden; padding: 7px 9px !important; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .order-list-table .ant-table-tbody > tr > td > .ant-typography,
 .order-list-table .ant-table-tbody > tr > td .ant-typography-secondary { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .order-list-table .ant-table-tbody > tr > td .ant-space { max-width: 100%; }
 .order-list-table .ant-tag { margin-inline-end: 0; padding-inline: 5px; font-size: 11px; line-height: 18px; }
 .order-list-table .ant-btn-sm { height: 24px; padding-inline: 6px; font-size: 11px; }
-.order-list-table .ant-pagination { margin: 12px 0 0 !important; font-size: 12px; }
+.order-list-table .ant-pagination { margin: 12px 0 !important; font-size: 12px; }
 .threshold-card { min-height: 155px; overflow: hidden; }.threshold-card--eur { border-top: 3px solid #2d88ba; }.threshold-card--gbp { border-top: 3px solid #6d5ac6; }
 .remote-template__rules-title { display: flex; align-items: center; justify-content: space-between; margin: 18px 0 10px; padding-bottom: 10px; border-bottom: 1px solid #dce8ef; color: #195c70; font-size: 13px; font-weight: 800; letter-spacing: .5px; }
 .remote-rule-row { display: grid; grid-template-columns: 86px minmax(130px, 1fr) minmax(120px, 1fr) 34px; gap: 8px; align-items: start; margin-bottom: 8px; padding: 10px 10px 0; border-left: 3px solid #42a9b8; background: #f8fcfd; }
@@ -204,12 +238,18 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   flex-wrap: wrap;
 }
 .billing-page-title { margin-bottom: 18px; }
-.billing-page-title h2.ant-typography { margin: 0; }
+.billing-page-title h2.ant-typography { margin: 0; font-size: 26px; }
+.billing-controls {
+  padding: 13px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--controls);
+}
 .billing-search {
   display: grid;
   grid-template-columns: 1.6fr repeat(3, 1fr);
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 11px;
 }
 .billing-search > * { min-width: 0; }
 .billing-actions .ant-typography, .billing-help.ant-typography { font-size: 13px; }
@@ -219,15 +259,15 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .billing-orders .ant-btn-sm { padding-inline: 6px; font-size: 13px; }
 .billing-order-number small, .surcharge-table small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .billing-anomaly { margin-right: 6px; color: #c53740; }
-.reconciliation-drawer .ant-drawer-header { background: #fff; padding: 15px 24px; }
+.reconciliation-drawer .ant-drawer-header { background: var(--topbar); padding: 15px 24px; }
 .reconciliation-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; overflow-wrap: anywhere; }
 .reconciliation-title > span:first-child { font-size: 19px; font-variant-numeric: tabular-nums; }
-.reconciliation-drawer .ant-drawer-body { background: #f3f6fa; padding: 18px 22px 32px; }
+.reconciliation-drawer .ant-drawer-body { background: var(--surface); padding: 18px 22px 32px; }
 .reconciliation-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; font-variant-numeric: tabular-nums; }
 .reconciliation-overview, .reconciliation-section {
   border: 1px solid var(--edge);
   border-radius: 10px;
-  background: #fff;
+  background: var(--panel);
   overflow: hidden;
 }
 .reconciliation-amounts, .reconciliation-meta { margin: 0; }
@@ -235,12 +275,12 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   border-bottom: 1px solid var(--edge);
-  color: var(--navy);
-  background: #f7faff;
+  color: var(--ink);
+  background: var(--controls);
 }
 .reconciliation-amounts > div { padding: 16px 22px; }
 .reconciliation-amounts > div + div { border-inline-start: 1px solid var(--edge); }
-.reconciliation-amounts dt { font-size: 13px; color: #4a6680; font-weight: 500; }
+.reconciliation-amounts dt { font-size: 13px; color: var(--muted); font-weight: 500; }
 .reconciliation-amounts dd {
   display: flex;
   align-items: center;
@@ -257,7 +297,7 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .charge-outcome.charge-debit { background: #fff2df; }
 .charge-outcome.charge-refund, .charge-outcome.charge-settled { background: #e3f6ef; }
 .charge-outcome.charge-error { color: #b22933; background: #fff0f1; }
-.charge-outcome.charge-neutral { color: var(--muted); background: #eaf0f7; }
+.charge-outcome.charge-neutral { color: var(--muted); background: var(--table-head); }
 .charge-outcome dd:has(.anticon) { font-size: 21px; min-height: 1.8em; }
 .reconciliation-meta {
   display: grid;
@@ -277,7 +317,7 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 }
 .charge-source dt { flex-shrink: 0; }
 .charge-source dd { margin: 0; font-size: 13px; font-weight: 400; }
-.reconciliation-section h3 { margin: 0; padding: 14px 18px; font-size: 16px; font-weight: 650; color: var(--navy); }
+.reconciliation-section h3 { margin: 0; padding: 14px 18px; font-size: 16px; font-weight: 650; color: var(--ink); }
 .charge-currency, .surcharge-total { color: var(--muted); font-size: 13px; font-weight: 500; }
 .cost-match { display: inline-flex; align-items: center; gap: 6px; color: var(--positive); font-size: 13px; font-weight: 600; }
 .reconciliation-section .ant-alert { margin: 0 16px 12px; }
@@ -288,27 +328,27 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
 .charge-table th, .charge-table td { padding: 10px 18px; text-align: right; overflow-wrap: anywhere; }
 .charge-table th { font-weight: 500; }
 .charge-table tr > :first-child { width: 32%; text-align: left; }
-.charge-table thead { font-size: 13px; background: #f2f6fa; color: #405973; }
+.charge-table thead { font-size: 13px; background: var(--table-head); color: #2a4b53; }
 .charge-table thead th { font-weight: 600; }
-.charge-table tbody tr { border-top: 1px solid #eaf0f5; }
+.charge-table tbody tr { border-top: 1px solid var(--row-edge); }
 .charge-table small { display: block; font-size: 12px; color: var(--muted); }
 .charge-table .charge-changed { background: #fffbf4; }
 .charge-table .charge-changed:has(.charge-refund) { background: #f3fbf8; }
-.charge-table .charge-adjustment { background: #f6f9ff; }
+.charge-table .charge-adjustment { background: #eaf1f0; }
 .charge-table .charge-debit, .charge-table .charge-refund { font-weight: 600; }
-.charge-table .charge-empty { color: #8090a4; }
-.charge-table tfoot { color: var(--navy); background: #f2f7fc; border-top: 1px solid #d5e1ed; }
+.charge-table .charge-empty { color: #647a80; }
+.charge-table tfoot { color: var(--ink); background: var(--controls); border-top: 1px solid var(--edge); }
 .charge-table tfoot th, .charge-table tfoot td { font-weight: 700; font-size: 15px; }
 .reconciliation-section .ant-table-cell:first-child { padding-inline-start: 18px; }
 .reconciliation-section .ant-table-cell:last-child { padding-inline-end: 18px; }
 .surcharge-table .ant-table-row { cursor: pointer; }
 .surcharge-table .ant-table table tbody > tr.ant-table-row > td.ant-table-cell:first-child { padding-inline: 2px; text-align: center; }
-.surcharge-table .ant-table-row .ant-btn { color: var(--blue); }
+.surcharge-table .ant-table-row .ant-btn { color: var(--primary); }
 .surcharge-table .ant-tag { margin: 0; }
 .surcharge-evidence { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 24px; padding: 8px 26px; overflow-wrap: anywhere; }
 .surcharge-evidence strong { display: block; margin-bottom: 6px; }
 .surcharge-formula { white-space: pre-wrap; }
-.reconciliation-records.ant-collapse { background: #fff; }
+.reconciliation-records.ant-collapse { background: var(--panel); }
 .reconciliation-records .ant-collapse-header-text { font-weight: 500; }
 @media (max-width: 1020px) {
   .billing-search { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -317,6 +357,7 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   .reconciliation-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 600px) {
+  .billing-controls { padding: 10px; }
   .order-filter .order-filter-dates { display: grid; grid-template-columns: 1fr auto 1fr; }
   .order-filter-dates .ant-space-item:first-child { grid-column: 1 / -1; }
   .order-filter-dates input[type=date] { width: 100% !important; padding-inline: 6px; }
@@ -353,17 +394,17 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   min-height: 100vh;
   min-height: 100dvh;
   padding: 32px 9vw;
-  background: linear-gradient(90deg, rgba(9, 34, 60, .72), transparent 72%), url('./freight-harbour.webp') center / cover;
+  background: linear-gradient(90deg, #1d424db8, transparent 72%), url('./freight-harbour.webp') center / cover;
 }
 .login-panel {
   width: min(410px, 100%);
   padding: 38px;
   border-radius: 16px;
-  background: #fff;
-  box-shadow: 0 24px 76px #061b3350;
+  background: var(--panel);
+  box-shadow: 0 24px 76px #16353d50;
 }
-.login-panel .brand { height: auto; color: var(--navy); padding: 0; }
-.login-panel .brand-name span { color: #52677a; }
+.login-panel .brand { height: auto; color: var(--ink); margin: 0; padding: 0; }
+.login-panel .brand-name span { color: var(--muted); }
 .login-panel h1.ant-typography { margin: 32px 0 24px; font-size: 24px; }
 .login-panel .ant-input-prefix { margin-inline-end: 10px; color: var(--muted); }
 .login-panel .ant-btn { margin-top: 6px; }
@@ -379,7 +420,7 @@ button:focus-visible, .charge-table-scroll:focus-visible { outline: 2px solid va
   .workspace-panel { padding: 14px; overflow-x: auto; }
   .workspace-panel > .ant-row > .ant-col { flex-basis: 100%; max-width: 100%; }
   .workspace-panel .ant-table-content, .ant-drawer .ant-table-content { overflow-x: auto; }
-  .home-links { grid-template-columns: 1fr; padding: 8px; }
+  .home-links { grid-template-columns: 1fr; gap: 9px; margin-top: 10px; }
   .home-links button { padding: 16px; }
   .port-banner { background-position: 60% center; }
   .login-page { padding: 20px; justify-content: center; }

@@ -2,7 +2,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { useLiveOrders, useLiveOrderDetail, useStableOrders, type LiveOrders } from '@movix/order-live';
 import { createRoot } from 'react-dom/client';
 import { BellOutlined, DeleteOutlined, FileExcelOutlined, FileTextOutlined, LogoutOutlined, PlusOutlined, WalletOutlined } from '@ant-design/icons';
-import { Alert, AutoComplete, Badge, Button, Card, Col, Descriptions, Divider, Empty, Form, Input, InputNumber, Layout, List, Modal, Row, Select, Space, Spin, Statistic, Table, Tag, Typography, message } from 'antd';
+import { Alert, AutoComplete, Badge, Button, Card, Col, ConfigProvider, Descriptions, Divider, Empty, Form, Input, InputNumber, Layout, List, Modal, Row, Select, Space, Spin, Statistic, Table, Tag, Typography, message, type ThemeConfig } from 'antd';
 import 'antd/dist/reset.css';
 import './styles.css';
 import { CustomerOrderImport } from './customer-order-import';
@@ -10,6 +10,40 @@ import { CustomerRecharges } from './customer-recharges';
 import { useAppVersion } from './use-app-version';
 import { errorText, showDispatchError, showDispatchFailures, showOperationError } from './error-dialog';
 import { buildLabelArchive, type BatchLabelFailure } from './customer-order-batch';
+
+const customerTheme: ThemeConfig = {
+  token: {
+    colorPrimary: '#25535e',
+    colorInfo: '#25535e',
+    colorSuccess: '#087859',
+    colorWarning: '#b95a09',
+    colorError: '#c53740',
+    colorText: '#192f37',
+    colorTextSecondary: '#415b62',
+    colorTextDescription: '#526c72',
+    colorTextPlaceholder: '#526c72',
+    colorBorder: '#a3b8bb',
+    colorBorderSecondary: '#d5e0e0',
+    colorBgBase: '#f5f8f7',
+    colorBgLayout: '#e0e9e9',
+    colorBgContainer: '#f5f8f7',
+    colorBgElevated: '#f5f8f7',
+    colorBgMask: 'rgba(21, 43, 51, 0.40)',
+    fontFamily: '"Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+    borderRadius: 7,
+    controlHeight: 36,
+  },
+  components: {
+    Button: { primaryShadow: 'none', defaultShadow: 'none', fontWeight: 500 },
+    Card: { headerHeight: 48, headerBg: '#edf3f2', headerFontSize: 16, bodyPadding: 20 },
+    Form: { labelColor: '#415b62' },
+    Table: {
+      headerBg: '#cfddde', headerColor: '#2a4b53', headerSplitColor: 'transparent',
+      rowHoverBg: '#e5eeee', rowSelectedBg: '#deebeb', rowSelectedHoverBg: '#d5e6e6',
+      cellPaddingBlock: 12, cellPaddingInline: 14, cellPaddingBlockSM: 9, cellPaddingInlineSM: 12,
+    },
+  },
+};
 
 const API = import.meta.env.VITE_API_BASE ?? '/api';
 const assistNonce = new URLSearchParams(window.location.search).get('admin_assist');
@@ -153,7 +187,37 @@ function CustomerApp() {
       else setImporting(true);
     } catch (error) { showOperationError(error, '申报必填配置加载失败'); }
   };
-  return <>{versionNotice}{assistMode && <Alert banner showIcon type="warning" message={`管理员 ${assistedBy || "正在协助"} 正在操作客户 ${account.username} 的账户`} description="协助会话有效期为 15 分钟；此标签页中的操作会使用该客户账户，结束后请点击右上角的结束协助。" />}<Layout className="customer-layout"><header className="customer-header"><b><i>M</i> MOVIX FREIGHT</b><Space><Badge count={notifications.filter((item) => !item.readAt).length} size="small"><span className="customer-header__notice"><BellOutlined /> 消息</span></Badge><span>{account?.username ?? '客户自助中心'}</span>{account?.status !== 'FROZEN' && <Button icon={<FileExcelOutlined />} onClick={() => { void openOrderDialog('import'); }}>Excel 批量导入</Button>}{account?.status !== 'FROZEN' && <Button type="primary" onClick={() => { void openOrderDialog('create'); }}>创建运单</Button>}<Button type="text" icon={<LogoutOutlined />} onClick={logout}>{assistMode ? "结束协助" : "退出"}</Button></Space></header><main className="customer-main"><Portal account={account} notifications={notifications} orderLive={orderLive} request={request} refresh={refresh} /></main><Modal open={creating} footer={null} width={1060} destroyOnClose onCancel={() => setCreating(false)} title="创建运单"><CustomerOrderCreate suppliers={suppliers} countries={countries} declarationFields={declarationFields} request={request} onDone={async () => { setCreating(false); await refresh(); }} /></Modal><Modal open={importing} footer={null} width={1060} destroyOnClose onCancel={() => setImporting(false)} title="Excel 批量导入运单"><CustomerOrderImport services={services} request={request} onDone={refresh} /></Modal></Layout></>;
+  return <>
+    {versionNotice}
+    {assistMode && <Alert banner showIcon type="warning" message={`管理员 ${assistedBy || "正在协助"} 正在操作客户 ${account.username} 的账户`} description="协助会话有效期为 15 分钟；此标签页中的操作会使用该客户账户，结束后请点击右上角的结束协助。" />}
+    <Layout className="customer-layout">
+      <header className="customer-header">
+        <div className="customer-header__inner">
+          <b className="customer-brand"><i aria-hidden="true">M</i> MOVIX FREIGHT</b>
+          <div className="customer-header__account">
+            <Badge count={notifications.filter((item) => !item.readAt).length} size="small">
+              <span className="customer-header__notice"><BellOutlined /> 消息</span>
+            </Badge>
+            <span className="customer-header__username">{account?.username ?? '客户自助中心'}</span>
+          </div>
+          <nav className="customer-header__actions" aria-label="客户中心操作">
+            {account?.status !== 'FROZEN' && <Button icon={<FileExcelOutlined />} onClick={() => { void openOrderDialog('import'); }}>Excel 批量导入</Button>}
+            {account?.status !== 'FROZEN' && <Button type="primary" onClick={() => { void openOrderDialog('create'); }}>创建运单</Button>}
+            <Button type="text" icon={<LogoutOutlined />} onClick={logout}>{assistMode ? "结束协助" : "退出"}</Button>
+          </nav>
+        </div>
+      </header>
+      <main className="customer-main">
+        <Portal account={account} notifications={notifications} orderLive={orderLive} request={request} refresh={refresh} />
+      </main>
+      <Modal open={creating} footer={null} width={1060} destroyOnClose onCancel={() => setCreating(false)} title="创建运单">
+        <CustomerOrderCreate suppliers={suppliers} countries={countries} declarationFields={declarationFields} request={request} onDone={async () => { setCreating(false); await refresh(); }} />
+      </Modal>
+      <Modal open={importing} footer={null} width={1060} destroyOnClose onCancel={() => setImporting(false)} title="Excel 批量导入运单">
+        <CustomerOrderImport services={services} request={request} onDone={refresh} />
+      </Modal>
+    </Layout>
+  </>;
 }
 
 function Login({ onSuccess }: { onSuccess: (token: string) => void }) {
@@ -362,7 +426,7 @@ function Portal({ account, notifications, orderLive, request, refresh }: { accou
     <Row gutter={18}><Col xs={24} md={12}><Card className="customer-wallet customer-wallet--eur" title="EUR 账户余额" extra={<Tag color="blue">EUR</Tag>}><Statistic value={Number(wallet('EUR')?.balance ?? 0)} precision={2} prefix="€" /><Typography.Text type="secondary">最近更新：{wallet('EUR')?.updatedAt ? new Date(wallet('EUR').updatedAt).toLocaleString() : '—'}</Typography.Text></Card></Col><Col xs={24} md={12}><Card className="customer-wallet customer-wallet--gbp" title="GBP 账户余额" extra={<Tag color="purple">GBP</Tag>}><Statistic value={Number(wallet('GBP')?.balance ?? 0)} precision={2} prefix="£" /><Typography.Text type="secondary">最近更新：{wallet('GBP')?.updatedAt ? new Date(wallet('GBP').updatedAt).toLocaleString() : '—'}</Typography.Text></Card></Col></Row>
     <Row gutter={18} className="customer-section"><Col xs={24} lg={14}><Card title={<Space><BellOutlined />账户提醒</Space>} extra={<Tag>{notifications.length} 条</Tag>}>{notifications.length ? <List dataSource={notifications} locale={{ emptyText: '暂无提醒' }} renderItem={(item: any) => <List.Item actions={!item.readAt ? [<Button key="read" type="link" onClick={() => void markRead(item.id)}>标为已读</Button>] : undefined}><List.Item.Meta title={<Space>{item.title}<Tag color={item.readAt ? 'default' : 'orange'}>{item.readAt ? '已读' : '未读'}</Tag></Space>} description={<>{item.content}<br /><Typography.Text type="secondary">{new Date(item.createdAt).toLocaleString()}</Typography.Text></>} /></List.Item>} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户提醒" />}</Card></Col><Col xs={24} lg={10}><Card title={<Space><WalletOutlined />近期资金流水</Space>}><Table size="small" rowKey="id" pagination={false} dataSource={(account.wallets ?? []).flatMap((item: any) => item.ledgers?.map((ledger: any) => ({ ...ledger, currency: item.currency })) ?? []).sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 8)} columns={[{ title: '币种', dataIndex: 'currency' }, { title: '金额', dataIndex: 'amount' }, { title: '类型', dataIndex: 'type', render: (value: string) => walletLedgerLabels[value] ?? value ?? '—' }, { title: '时间', dataIndex: 'createdAt', render: (value) => new Date(value).toLocaleDateString() }]} /></Card></Col></Row>
     <CustomerRecharges request={request} />
-    <Card className="customer-section" title={<Space><FileTextOutlined />近期订单</Space>}>
+    <Card className="customer-section customer-orders" title={<Space><FileTextOutlined />近期订单</Space>}>
       <Space wrap style={{ marginBottom: 12 }}>
         <Typography.Text type={orderLive.error ? 'warning' : 'secondary'}>{orderLive.error ? '同步暂时中断，保留当前列表并自动重试' : orderLive.syncedAt ? `自动同步中 · 最近更新 ${orderLive.syncedAt.toLocaleTimeString()}` : '正在加载订单'}</Typography.Text>
         <Button size="small" loading={orderLive.busy} onClick={() => void orderLive.refresh()}>刷新列表</Button>
@@ -379,11 +443,11 @@ function Portal({ account, notifications, orderLive, request, refresh }: { accou
         <Typography.Text type="secondary">表头勾选框选择当前页</Typography.Text>
       </div>
       <Table loading={!orderLive.loaded && orderLive.busy} rowKey="id" dataSource={orders} rowSelection={{ selectedRowKeys: selectedOrderIds, preserveSelectedRowKeys: true, onChange: (keys) => setSelectedOrderIds(keys.map(String)), columnWidth: 42 }} pagination={{ current: currentOrderPage, pageSize: 8, onChange: (nextPage) => { setOrderPage(nextPage); setSelectedOrderIds([]); } }} locale={{ emptyText: '暂无订单' }} scroll={{ x: 1580 }} columns={[
-        { title: '运单号', dataIndex: 'orderNo', width: 210, render: (value, order: any) => <><div>{value}</div>{order.clientReference && <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, overflowWrap: 'anywhere' }} title="客户参考号">{order.clientReference}</Typography.Text>}</> },
+        { title: '运单号', dataIndex: 'orderNo', width: 210, render: (value, order: any) => <><div className="customer-order-number">{value}</div>{order.clientReference && <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, overflowWrap: 'anywhere' }} title="客户参考号">{order.clientReference}</Typography.Text>}</> },
         { title: '转单号', dataIndex: 'carrierTrackingNumber', width: 145, render: (value: string | null) => value || '—' },
-        { title: '服务', render: (_, order: any) => order.service?.name },
+        { title: '服务', className: 'customer-order-service', render: (_, order: any) => order.service?.name },
         { title: '目的国家', dataIndex: 'recipientCountryCode' },
-        { title: '预扣', render: (_, order: any) => `${order.currency} ${order.prechargedAmount}` },
+        { title: '预扣', className: 'customer-order-precharge', render: (_, order: any) => `${order.currency} ${order.prechargedAmount}` },
         { title: '订单状态', dataIndex: 'shipmentStatus', render: (value) => <Tag>{shipmentStatusLabel(value)}</Tag> },
         { title: '面单生成状态', render: (_, order: any) => <Tag color={order.dispatch?.status === 'READY' ? 'green' : order.dispatch?.status === 'PAUSED' ? 'gold' : ['FAILED', 'UNKNOWN', 'STALLED', 'BLOCKED'].includes(order.dispatch?.status) ? 'red' : 'processing'}>{dispatchStatusLabel(order.dispatch?.status)}</Tag> },
         { title: '轨迹状态', render: (_, order: any) => <Space direction="vertical" size={0}><Tag>{trackingStatusLabel(order.shipmentStatus === 'CANCELLED' ? 'CANCELLED' : order.tracking?.status)}</Tag><Typography.Text type="secondary" style={{ fontSize: 11 }}>{order.tracking?.lastSyncedAt ? new Date(order.tracking.lastSyncedAt).toLocaleString() : '尚未同步'}</Typography.Text></Space> },
@@ -418,4 +482,10 @@ function Portal({ account, notifications, orderLive, request, refresh }: { accou
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<StrictMode><CustomerApp /></StrictMode>);
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <ConfigProvider theme={customerTheme}>
+      <CustomerApp />
+    </ConfigProvider>
+  </StrictMode>,
+);

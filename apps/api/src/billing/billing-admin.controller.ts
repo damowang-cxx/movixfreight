@@ -57,6 +57,8 @@ class CustomerBillExportDto {
 class WeeklyPrechargeExportDto {
   @IsString() @Matches(/\S/) customerId!: string;
   @IsEnum(Currency) currency!: Currency;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) startDate?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) endDate?: string;
 }
 
 @RequireAdminRoles(AdminRole.SUPER_ADMIN, AdminRole.FINANCE)

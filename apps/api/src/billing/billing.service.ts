@@ -12,7 +12,7 @@ import { fedexFeeBreakdown } from './fedex-fees';
 import { buildCustomerBill, customerBillWhere, type CustomerBillFilter } from './customer-bill-export';
 import { orderPrechargeFeeSelect, orderPrechargeFeeWhere } from './order-precharge-breakdown';
 import { reconciliationCharges } from './reconciliation-charges';
-import { buildWeeklyPrecharge, previousShanghaiWeek, weeklyPrechargeSelect, weeklyPrechargeWhere, type WeeklyPrechargeFilter } from './weekly-precharge-export';
+import { buildWeeklyPrecharge, weeklyPrechargeRange, weeklyPrechargeSelect, weeklyPrechargeWhere, type WeeklyPrechargeFilter } from './weekly-precharge-export';
 
 type ImportedRow = {
   lineNo: number;
@@ -74,14 +74,18 @@ export class BillingService {
   }
 
   async exportWeeklyPrecharge(filter: WeeklyPrechargeFilter) {
-    const week = previousShanghaiWeek();
+    const range = weeklyPrechargeRange(filter);
     const [first, ...remaining] = await this.prisma.order.findMany({
-      where: weeklyPrechargeWhere(filter, week),
+      where: weeklyPrechargeWhere(filter, range),
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       select: weeklyPrechargeSelect,
     });
-    if (!first) throw new BadRequestException('该客户上周没有符合条件的该币种运单');
-    return buildWeeklyPrecharge([first, ...remaining], week);
+    if (!first) throw new BadRequestException('所选日期范围内没有符合条件的该客户、该币种运单');
+    const countries = await this.prisma.country.findMany({
+      where: { code: { in: [...new Set([first, ...remaining].map(order => order.recipientCountryCode))] } },
+      select: { code: true, chineseName: true },
+    });
+    return buildWeeklyPrecharge([first, ...remaining], range, new Map(countries.map(country => [country.code, country.chineseName])));
   }
 
   constructor(private readonly prisma: PrismaService, private readonly balanceAlerts: BalanceAlertsService, private readonly pricing: PricingService) {}
