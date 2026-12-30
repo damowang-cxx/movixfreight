@@ -16,3 +16,5 @@ apps/api/prisma/dev.db
 /tmp/order-live-check/
 config/dpd-test-order.local.json
 /infra/scripts/__pycache__/
+/apps/api/scripts/__pycache__/
+/apps/api/test/__pycache__/

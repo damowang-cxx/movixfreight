@@ -8,10 +8,11 @@ import { NEXTSLS_DPD_DRIVER } from '../connectors/nextsls-dpd-routing';
 import { CancellationRefundService, withCancellationTransaction } from './cancellation-refund.service';
 import { nextslsIdentity, nextslsReference } from '../connectors/nextsls-dpd-reference';
 import { connectorAuditValue } from '../connectors/connector-audit.service';
+import { NextslsDpdLabelService } from './nextsls-dpd-label.service';
 
 @Injectable()
 export class NextslsDpdShipmentService {
-  constructor(private readonly prisma: PrismaService, private readonly config: NextslsDpdConfig, private readonly connector: NextslsDpdConnector, private readonly refunds: CancellationRefundService) {}
+  constructor(private readonly prisma: PrismaService, private readonly config: NextslsDpdConfig, private readonly connector: NextslsDpdConnector, private readonly refunds: CancellationRefundService, private readonly labels: NextslsDpdLabelService) {}
   async cancel(id: string, operatorId?: string) {
     const { order, profile } = await this.load(id);
     this.refunds.assertRefundable(order);
@@ -134,7 +135,13 @@ export class NextslsDpdShipmentService {
       if (orderedBoxes.some(box => !box)) throw new ConflictException('面单箱号与原订单不一致');
       const orderedParcels = order.boxes.length === 1 ? parcels : sequence.map(no => parcels.find((parcel: any) => parcel.ext_number === ((order.supplierRouteSnapshot as any)?.supplierBoxReferences?.find((entry: any) => entry.boxNo === no)?.reference ?? no)));
       if (orderedParcels.some((parcel: any) => !parcel) || new Set(parcels.map((parcel: any) => parcel.ext_number)).size !== parcels.length) throw new ConflictException('渠道面单未回传唯一的原箱号，不能安全匹配多件面单');
-      const pdfs = await Promise.all(orderedParcels.map((parcel: any) => this.connector.label(profile, parcel.label_url, { orderId: id })));
+      // Process sequentially to bound PDF subprocess memory on multi-piece orders.
+      // Only sanitized bytes enter ShipmentLabel; all customer download paths reuse them.
+      const pdfs: Buffer[] = [];
+      for (const parcel of orderedParcels) {
+        const source = await this.connector.label(profile, parcel.label_url, { orderId: id });
+        pdfs.push(await this.labels.sanitize(source));
+      }
       await this.prisma.$transaction(async tx => {
         const claim = await tx.order.updateMany({ where: { id, shipmentStatus: 'GENERATING' }, data: { shipmentStatus: 'GENERATED', carrierTrackingNumber: tracking } });
         if (claim.count !== 1) throw new ConflictException('订单面单状态已改变');

@@ -44,6 +44,45 @@
 
 面单允许从 `https://dfscom.nextsls.com` 和 `https://mw.nextsls.com` 下载；实测返回的 `http://mw.nextsls.com` 地址自动升级为 HTTPS。其他可信 HTTPS 域名须显式加入连接配置 `labelHosts`。仅 `dfscom.nextsls.com` 的下载请求携带 API token，下载校验 PDF 标识和大小。
 
+## DPD 面单账号方电话处理
+
+新智慧 DPD 最终面单下载后、写入 `ShipmentLabel.content` 前，自动删除 Sender 区域 `Phone:02073790344` 中的 **11 位数字**，保留 `Phone:`、公司地址、`Account`、转单号、页面尺寸和条码。处理不改变发给新智慧的下单请求，也不修改供应商端订单。其他驱动不经过此处理。
+
+实现为 Node Worker 调用离线 Python/pypdf 处理器，通过字体 ToUnicode 映射识别已验证 DPD 版式中的逐字 `Tj` 指令，只移除目标数字的文字绘制指令，再完整重写 PDF；不覆盖白块、不做 OCR、不将条码转图片。重新打开输出，检查页面数量/尺寸及提取文字仅减少目标号码。已处理面单可重复输入，其他电话号码保持不变。
+
+仅处理已验证的文本版式；图片面单、未知字体/布局、目标号码出现在不支持的位置、PDF 无法解析或处理器超时等情况，会阻止面单入库和发布，订单记录本地处理失败原因。不会回退返回原件，不会自动重新下单；已保存的供应商受理回执保留，须按原运单号人工核查。多箱订单逐张处理以控制峰值内存，全部通过后才在同一事务中入库。客户网页和开放 API 均读取入库后的内容，每次下载不重新处理。
+
+处理脚本为 `apps/api/scripts/nextsls_dpd_label.py`，依赖锁定在 `apps/api/scripts/nextsls-pdf-requirements.txt`。Dockerfile 在构建阶段安装 Python 和依赖、运行无网络/无数据库的合成 PDF 测试及编译后 Node→Python 测试，运行镜像包含所需 Python 环境。无需在宿主机手动安装 Python，也无需修改 `connectors.production.json`。非 Docker 部署需自行安装同一依赖，并可用 `NEXTSLS_DPD_PYTHON` 指向 Python 可执行文件。
+
+### 本次服务器更新
+
+本次不修改数据库结构，不需要 SQL 迁移。先将包含本次改动的代码提交并推送到服务器使用的发布分支，再在服务器执行项目现有更新脚本（默认 `origin/main`）：
+
+```bash
+cd /home/ubuntu/movixfreight
+bash infra/scripts/update-production.sh --yes
+```
+
+该脚本会检查未提交改动、处理中任务及数据库变更，备份数据库，快进同步代码，重新构建并更新服务，最后检查就绪状态。处理中任务导致拦截时，等待其完成；卡住的旧测试任务按下文“暂停面单任务”流程处理，不直接改订单状态或重提供应商订单。
+
+更新后验证两个容器内的实际 Python 环境和离线处理链路（仅使用合成 PDF，不创建订单、不调用供应商）：
+
+```bash
+dc() {
+  docker compose --env-file .env.production -f docker-compose.server.yml "$@"
+}
+
+dc ps
+for service in api worker; do
+  dc exec -T "$service" /opt/nextsls-pdf/bin/python -c 'import pypdf; print(pypdf.__version__)'
+  dc exec -T "$service" node apps/api/test/nextsls-dpd-label-built-smoke.cjs
+done
+curl --fail http://127.0.0.1:3340/api/health/ready
+dc logs --tail=100 api worker
+```
+
+预期 Python 依赖版本为 `7.3.1`，处理链路打印 `PASS`。更新后收到的新面单会自动处理；已入库的历史面单不会被本次发布重写，客户之前已下载的副本也不会改变。不要为处理历史面单重新调用 `create`；若需历史数据处理，应另做按订单/驱动限定的离线回填与备份。
+
 ## 错误显示与接口日志
 
 对卡住的旧测试单，可通过管理员订单列表或详情中的「暂停面单任务」停止自动处理并解除该任务的部署拦截。暂停保留预扣款、日志及供应商订单，具体行为与首次部署说明见[管理员暂停面单任务](shipment-dispatch-pause.md)。

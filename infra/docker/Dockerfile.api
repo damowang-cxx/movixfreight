@@ -4,6 +4,12 @@ WORKDIR /app
 
 RUN corepack enable
 
+# PDF glyph removal is offline and uses a pinned, pure-Python dependency.
+RUN apk add --no-cache python3 py3-pip && python3 -m venv /opt/nextsls-pdf
+COPY apps/api/scripts/nextsls-pdf-requirements.txt /tmp/nextsls-pdf-requirements.txt
+RUN /opt/nextsls-pdf/bin/pip install --no-cache-dir --disable-pip-version-check -r /tmp/nextsls-pdf-requirements.txt
+ENV NEXTSLS_DPD_PYTHON=/opt/nextsls-pdf/bin/python
+
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 
 COPY apps/api/package.json apps/api/package.json
@@ -30,11 +36,19 @@ RUN pnpm --filter @movix/api build
 # Test compiled CommonJS + Linux native image conversion without UPS/DB requests.
 RUN node apps/api/test/ups-built-smoke.cjs
 
+# Exercise the Python helper and the compiled Node-to-Python binary pipeline.
+RUN /opt/nextsls-pdf/bin/python apps/api/test/test_nextsls_dpd_label.py
+RUN node apps/api/test/nextsls-dpd-label-built-smoke.cjs
+
 FROM node:22-alpine
 
 WORKDIR /app
 
 ENV NODE_ENV=production
+ENV NEXTSLS_DPD_PYTHON=/opt/nextsls-pdf/bin/python
+
+RUN apk add --no-cache python3
+COPY --from=build /opt/nextsls-pdf /opt/nextsls-pdf
 
 COPY --from=build /app /app
 

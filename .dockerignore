@@ -9,6 +9,8 @@
 config/connectors.local.json
 config/connectors.production.json
 tmp
+output
+**/__pycache__
 **/*.dump
 **/*.log
 .playwright-cli

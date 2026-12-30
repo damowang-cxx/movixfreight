@@ -1,0 +1,50 @@
+{
+  "source": "D:\\code\\letme\\movixfreight\\tmp\\nextsls-dpd-local\\results\\DPD-15504437017500.pdf",
+  "output": "D:\\code\\letme\\movixfreight\\output\\pdf\\DPD-15504437017500-phone-removed.pdf",
+  "edit": {
+    "removed_glyph_show_operators": 11,
+    "original_form_stream_bytes": 17809,
+    "modified_form_stream_bytes": 17710
+  },
+  "validation": {
+    "text_changed_only_by_removing_target_phone": true,
+    "phone_prefix_preserved": true,
+    "page_geometry_unchanged": true,
+    "page_content_stream_unchanged": true,
+    "all_other_form_operators_unchanged": true,
+    "image_and_font_decoded_stream_sha256": {
+      "/Im7": "b5841af73a37e44d2399f7b24f68224f663e44cc139ba342e80d2b0b23a37ac6",
+      "/Im11": "e96664fb07aec667ccc49803398759e66f4ec2f4ac6511ec2ea0dd35b350a16c",
+      "/Im11/Mask": "0053e712bac6c00e39f8d796de8c7b8e0273cb2a8b2288fab57f601ff5ee8b4e",
+      "font/ToUnicode": "fd84d199a363a28a80414506e6f473a7f8ba5f65ea75550ea09a79a6402ae880",
+      "font/FontFile2": "b19b39013402686ffa7f5b1a8b498ed27a0df6a805c1b62933dabbd425d33dca"
+    },
+    "source_bytes": 10992,
+    "output_bytes": 10851,
+    "source_sha256": "b794d9d00b9af731aea79b002caf439137949621abcd46723a017d2db0df6e38",
+    "output_sha256": "f25a4c1793f50810bb06be7636d3b0892d6f81ab6726f21fceabe4dd5b3cefb2"
+  },
+  "benchmark": {
+    "runs": 100,
+    "includes": "PDF parse, clone, text-operator removal, serialize, reopen, and text extraction check; excludes process startup, disk/network I/O, rendering and scanning",
+    "median_wall_ms": 13.29509999959555,
+    "p95_wall_ms": 18.63469999807421,
+    "mean_cpu_ms_per_document": 13.59375,
+    "python_process_rss_after_runs_mib_not_incremental_per_document": 54.73046875
+  },
+  "visual_validation": {
+    "render_dpi": 300,
+    "pixel_dimensions": [
+      1184,
+      1184
+    ],
+    "changed_pixel_bbox": [
+      808,
+      443,
+      950,
+      461
+    ],
+    "bottom_barcode_region_pixel_identical": true,
+    "only_target_digits_have_changed_pixels": true
+  }
+}
