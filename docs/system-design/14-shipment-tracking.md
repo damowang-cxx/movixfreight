@@ -2,7 +2,7 @@
 
 ## 已实现范围
 
-- FedEx Relay 用订单原供应商 profile 代理调用 FedEx Track；UPS Official 用原 profile 的 OAuth 令牌逐箱查询 UPS Tracking。轨迹查询只读，不改变订单、余额或面单状态。
+- FedEx 按订单原供应商 profile 查询轨迹，支持 Ship-API Direct 和 FedEx 官方 Track API。UPS Official 用原 profile 的 OAuth 令牌逐箱查询 UPS Tracking。轨迹查询只读，不改变订单、余额或面单状态。
 - Worker 每分钟检查待同步目标，首次为最近 90 天已生成面单的订单补建目标；面单待揽收每 2 小时、在途每 1 小时查询。已妥投、已退回和已取消订单停止自动查询。异常暂存上次成功轨迹，按 15 分钟起指数退避（最多 24 小时）。
 - 管理员可在订单详情请求刷新，单票 5 分钟冷却；客户门户和 Open API 只读取持久化结果，不触发承运商请求。
 - 同一订单可以有多条承运商运单号轨迹；UPS 关联箱号，FedEx 优先使用面单运单号，缺失时使用订单主单号。按扫描时间、状态码、描述及地点生成事件去重键。
@@ -47,6 +47,24 @@ dc logs --tail=100 api worker
 迁移仅添加轨迹目标和事件表，不修改历史订单、面单、账务流水。新 Worker 启动后会自动为最近 90 天符合条件的历史订单补建轨迹目标并实际访问承运商 Track API，**不会重新打单**。如同一批部署还包含别的未执行 Prisma 增量迁移，必须先逐一审阅并执行，不能只执行此 SQL。若迁移失败，保持旧服务停机并核查数据库；不要运行 `db push --accept-data-loss`、清库或 `down -v`。
 
 ## 验收与边界
+
+### 启用 FedEx 官方查件
+
+1. 在 FedEx Developer Portal 准备含 **Basic Integrated Visibility（Track API）** 的项目，获取与供应商环境对应的项目 Client ID 和 Client Secret。对外公开查件页可以凭单号查件，系统调用 Track API 时需要项目 OAuth 凭据。[FedEx Track 文档](https://developer.fedex.com/api/en-us/catalog/track/v1/docs.html)、[FedEx OAuth 文档](https://developer.fedex.com/api/en-us/catalog/authorization/v1/docs.html)
+2. 在服务器的 `config/connectors.production.json` 中，在 `fedexRelay.profiles.<供应商连接编号>` 内添加以下字段。供应商连接编号以后台配置为准。本地测试可在被 Git 忽略的 `config/connectors.local.json` 中配置对应 Sandbox profile。
+
+   ```json
+   {
+     "officialTracking": {
+       "clientId": "FedEx 项目 Client ID",
+       "clientSecret": "FedEx 项目 Client Secret"
+     }
+   }
+   ```
+
+3. 更新服务后，在后台选择一票已揽收且官网可查的既有 FedEx 运单，点击「刷新轨迹」。比对扫描时间、地点和状态，再调用 Open API 的轨迹接口确认事件可读。
+
+设置 `officialTracking` 的 profile 会直接向对应环境的 FedEx 官方域名获取令牌和查询轨迹。省略该字段的 profile 继续使用 Ship-API Direct。后台技术信息会分别显示官方 OAuth、官方查件和中转站查件的 HTTP 错误。上述配置只用于查询轨迹，原 Ship-API Direct 配置仍用于打单、报价和取消运单。这次查件路径更新无需数据库迁移。
 
 ### 2026-12-09 FedEx Track 联调结果
 

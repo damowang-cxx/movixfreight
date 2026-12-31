@@ -8,6 +8,7 @@ import { SettingsService } from '../settings/settings.service';
 import { normalizeRecipientAddress } from './recipient-address';
 import { ShipmentDispatchQueueService } from '../open-api/shipment-dispatch-queue.service';
 import { supportsAutomaticShipment, getConnectorDriver } from '../connectors/connector-drivers.registry';
+import { assertFedExRecipient } from '../connectors/fedex-relay.mapper';
 import { assertUpsInput } from '../connectors/ups-official.mapper';
 import { UpsLabelService } from './ups-label.service';
 import { ProductsService } from '../products/products.service';
@@ -53,6 +54,9 @@ export class OrdersService {
       ? await this.products.resolvePublicServiceRoute(options.requestedServiceId, normalizedInput.recipientCountryCode)
       : options.allowSandbox ? await this.products.resolveOrderRoute(input.supplierId, normalizedInput.recipientCountryCode, true) : await this.products.resolveCustomerOrderRoute(input.supplierId, normalizedInput.recipientCountryCode);
     const recipientAddress = normalizeRecipientAddress(input.recipientAddress === undefined ? [input.recipientAddressLine1, input.recipientAddressLine2, input.recipientAddressLine3] : [input.recipientAddress], resolved.supplier.driverCode);
+    if (resolved.supplier.driverCode === 'FEDEX_RELAY') {
+      assertFedExRecipient({ ...normalizedInput, recipientAddressLine1: recipientAddress.line1 });
+    }
     if (resolved.supplier.driverCode === 'UPS_OFFICIAL') assertUpsInput(normalizedInput);
     if (resolved.supplier.driverCode === 'DPD_RELAY_UK') this.assertDpdInput(normalizedInput);
     const service = resolved.service;

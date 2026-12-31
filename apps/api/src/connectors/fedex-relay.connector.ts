@@ -4,6 +4,13 @@ import { FedexRelayConfig } from './fedex-relay.config';
 export type FedexRelayPayload = Record<string, unknown>;
 export type FedexLabel = { trackingNumber?: string; contentType: string; encodedLabel: string };
 
+export function fedexTrackingRequest(trackingNumbers: string[]) {
+  return {
+    includeDetailedScans: true,
+    trackingInfo: trackingNumbers.map(trackingNumber => ({ trackingNumberInfo: { trackingNumber } })),
+  };
+}
+
 /** Ship-API Direct 代理的 FedEx OAuth、Ship、Rate 和 Track 接口。 */
 @Injectable()
 export class FedexRelayConnector {
@@ -22,10 +29,7 @@ export class FedexRelayConnector {
   async validate(token: string, payload: FedexRelayPayload, profileKey?: string) { return this.post('/ship/v1/shipments/packages/validate', token, payload, profileKey); }
   async createShipment(token: string, payload: FedexRelayPayload, profileKey?: string) { return this.post('/ship/v1/shipments', token, payload, profileKey); }
   async track(token: string, trackingNumbers: string[], profileKey?: string) {
-    return this.post('/track/v1/trackingnumbers', token, {
-      includeDetailedScans: true,
-      trackingInfo: trackingNumbers.map(trackingNumber => ({ trackingNumberInfo: { trackingNumber } })),
-    }, profileKey);
+    return this.post('/track/v1/trackingnumbers', token, fedexTrackingRequest(trackingNumbers), profileKey);
   }
   /**
    * FedEx Ship API 的取消接口。取消只针对尚未交运/收货的运单；国际多件 Express

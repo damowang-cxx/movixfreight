@@ -2,8 +2,7 @@ import { BadRequestException, ConflictException, HttpException, Injectable, NotF
 import { Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
-import { FedexRelayConfig } from '../connectors/fedex-relay.config';
-import { FedexRelayConnector } from '../connectors/fedex-relay.connector';
+import { FedexTrackingConnector } from './fedex-tracking.connector';
 import { UpsOfficialConfig } from '../connectors/ups-official.config';
 import { UpsOfficialConnector, UpsRequestError } from '../connectors/ups-official.connector';
 import { DpdRelayConfig } from '../connectors/dpd-relay.config';
@@ -26,11 +25,11 @@ const summaryStatus = (statuses: string[]): string => {
   return 'UNKNOWN';
 };
 
-function fedexTrackFailure(error: unknown): { status: number; details: unknown } | null {
+function fedexTrackFailure(error: unknown): { status: number; operation: string; details: unknown } | null {
   if (!(error instanceof HttpException)) return null;
   const response = error.getResponse();
   if (!response || typeof response !== 'object') return null;
-  const payload = response as { status?: unknown; errors?: unknown };
+  const payload = response as { status?: unknown; stage?: unknown; errors?: unknown };
   const status = Number(payload.status);
   if (!Number.isInteger(status) || status < 400 || status > 599) return null;
   const scrub = (value: unknown, depth = 0): unknown => {
@@ -43,15 +42,15 @@ function fedexTrackFailure(error: unknown): { status: number; details: unknown }
     }
     return null;
   };
-  return { status, details: scrub(payload.errors) };
+  const operation = payload.stage === 'official-oauth' ? 'FedEx 官方 OAuth' : payload.stage === 'official-track' ? 'FedEx 官方查件' : 'FedEx 中转站查件';
+  return { status, operation, details: scrub(payload.errors) };
 }
 
 @Injectable()
 export class TrackingService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly fedexConfig: FedexRelayConfig,
-    private readonly fedex: FedexRelayConnector,
+    private readonly fedex: FedexTrackingConnector,
     private readonly upsConfig: UpsOfficialConfig,
     private readonly ups: UpsOfficialConnector,
     private readonly dpdConfig?: DpdRelayConfig,
@@ -155,10 +154,7 @@ export class TrackingService {
       let result: TrackingResult;
       let rawResponse: unknown = null;
       if (row.driverCode === 'FEDEX_RELAY') {
-        const state = this.fedexConfig.status(supplier.code, true);
-        if (!state.configured || state.environment.toUpperCase() !== supplier.environment) throw new Error('FedEx 原供应商 profile 未就绪或环境不匹配');
-        const token = await this.fedex.getAccessToken(supplier.code);
-        rawResponse = await this.fedex.track(token.accessToken, [row.trackingNumber], supplier.code);
+        rawResponse = await this.fedex.track(supplier.code, supplier.environment, row.trackingNumber);
         result = mapFedexTrack(rawResponse, [row.trackingNumber])[0]!;
       } else if (row.driverCode === 'UPS_OFFICIAL') {
         const profile = this.upsConfig.connection(supplier.code, supplier.environment);
@@ -192,7 +188,7 @@ export class TrackingService {
     } catch (error) {
       const count = row.failureCount + 1; const delay = Math.min(24 * 60, 15 * 2 ** Math.min(count, 6));
       const upstream = row.driverCode === 'FEDEX_RELAY' ? fedexTrackFailure(error) : null;
-      const technicalError = upstream ? `FedEx 查件 HTTP ${upstream.status}${upstream.details ? `：${JSON.stringify(upstream.details)}` : ''}`.slice(0, 500) : error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '[URL]').slice(0, 500) : '未知轨迹查询错误';
+      const technicalError = upstream ? `${upstream.operation} HTTP ${upstream.status}${upstream.details ? `：${JSON.stringify(upstream.details)}` : ''}`.slice(0, 500) : error instanceof Error ? error.message.replace(/https?:\/\/\S+/g, '[URL]').slice(0, 500) : '未知轨迹查询错误';
       await this.prisma.shipmentTracking.update({ where: { id }, data: { syncStatus: 'ERROR', publicMessage: '轨迹暂时无法更新，已保留上次结果，系统稍后重试', technicalError, failureCount: count, claimedAt: null, nextSyncAt: new Date(Date.now() + delay * 60_000) } });
       await this.prisma.connectorCallLog.create({ data: { orderId: row.orderId, driverCode: row.driverCode, operation: 'TRACK_SHIPMENT', status: 'FAILED', httpStatus: upstream?.status ?? (error instanceof UpsRequestError || error instanceof DpdRequestError ? error.upstreamStatus : error instanceof NextslsRequestError ? error.status : null), requestPayload: { trackingNumber: row.trackingNumber }, responsePayload: upstream ? { upstreamErrors: upstream.details as Prisma.InputJsonValue } : undefined, errorMessage: technicalError } });
     }

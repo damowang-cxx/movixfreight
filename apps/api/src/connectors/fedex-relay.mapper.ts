@@ -6,6 +6,12 @@ import { SettingsService } from '../settings/settings.service';
 
 type FedexOrder = Order & { service: Service & { supplier: Pick<Supplier, 'code' | 'driverCode'> }; boxes: Array<OrderBox & { items: OrderItemDeclaration[] }> };
 
+export function assertFedExRecipient(input: { recipientCity?: string | null; recipientAddressLine1?: string | null; recipientPhone?: string | null }) {
+  if (!input.recipientCity?.trim() || !input.recipientAddressLine1?.trim() || !input.recipientPhone?.trim()) {
+    throw new BadRequestException('收件人城市、地址和电话为 FedEx 打单必填字段');
+  }
+}
+
 @Injectable()
 export class FedexRelayMapper {
   constructor(private readonly config: FedexRelayConfig, private readonly settings: SettingsService) {}
@@ -18,7 +24,7 @@ export class FedexRelayMapper {
     if (selectedUnsupportedOption) throw new BadRequestException('该 FedEx 国家路由未启用已确认的税务、贸易条款、报关、清关或物品属性字段映射');
     const carrierServiceType = route?.carrierServiceType;
     if (!carrierServiceType) throw new BadRequestException('订单缺少不可变 FedEx 国家路由快照，不能重新发起面单请求');
-    if (!order.recipientCity || !order.recipientAddressLine1 || !order.recipientPhone) throw new BadRequestException('收件人城市、地址和电话为 FedEx 打单必填字段');
+    assertFedExRecipient(order);
     const connection = this.config.connection(order.service.supplier.code);
     const shipper = connection.shipper!;
     const labelSpecification = await this.settings.carrierLabelSpecification(order.service.supplierId, order.service.supplier.driverCode);

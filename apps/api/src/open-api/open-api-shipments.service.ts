@@ -43,7 +43,7 @@ export class OpenApiShipmentsService {
       supplierId: service.supplierId,
       recipientName: normalized.toAddress.name!,
       recipientCompany: normalized.toAddress.company,
-      recipientPhone: normalized.toAddress.mobile ?? normalized.toAddress.tel,
+      recipientPhone: normalized.recipientPhone,
       recipientCountryCode: normalized.destinationCountryCode,
       recipientPostcode: normalized.toAddress.postcode!,
       recipientCity: normalized.toAddress.city!,
@@ -92,7 +92,7 @@ export class OpenApiShipmentsService {
   private async normalizeShipment(shipment: OpenShipmentDto) {
     const toAddress = this.cleanAddress(shipment.to_address);
     const recipientAddress = { raw: [toAddress.address_1, toAddress.address_2, toAddress.address_3].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() };
-    this.assertRecipient(toAddress);
+    const recipientPhone = this.validateRecipient(toAddress);
     const destinationCountryCode = await this.destinationCountryCode(toAddress.country!);
     toAddress.country = destinationCountryCode;
     const fromAddress = shipment.from_address ? this.cleanAddress(shipment.from_address) : undefined;
@@ -117,17 +117,35 @@ export class OpenApiShipmentsService {
     const suppliedNumbers = boxes.map((box) => box.boxNo).filter((boxNo): boxNo is string => Boolean(boxNo)); if (new Set(suppliedNumbers).size !== suppliedNumbers.length) throw new BadRequestException('已填写的箱号不可重复');
     const taxWith = shipment.taxwith ?? 0; const taxNumber = shipment.tax_number?.trim() || undefined;
     if ((taxWith === 3 || taxWith === 4) && !taxNumber) throw new BadRequestException('taxwith 为 3 或 4 时必须填写 tax_number');
-    return { serviceCode: shipment.service.trim(), clientReference: normalizeClientReference(shipment.client_reference), taxWith, taxNumber, deliveryWith: shipment.deliverywith ?? '', exportWith: shipment.exportwith ?? 0, importWith: shipment.importwith ?? 0, attrs: [...new Set(shipment.attrs ?? [])], toAddress, fromAddress, recipientAddress, recipientState: toAddress.state_code || toAddress.state || undefined, destinationCountryCode, boxes, estimatedChargeableKg: boxes.reduce((sum, box) => sum + Number(box.weightKg), 0).toFixed(3) };
+    return { serviceCode: shipment.service.trim(), clientReference: normalizeClientReference(shipment.client_reference), taxWith, taxNumber, deliveryWith: shipment.deliverywith ?? '', exportWith: shipment.exportwith ?? 0, importWith: shipment.importwith ?? 0, attrs: [...new Set(shipment.attrs ?? [])], toAddress, fromAddress, recipientAddress, recipientPhone, recipientState: toAddress.state_code || toAddress.state || undefined, destinationCountryCode, boxes, estimatedChargeableKg: boxes.reduce((sum, box) => sum + Number(box.weightKg), 0).toFixed(3) };
   }
 
-  private cleanAddress(address: OpenAddressDto) { return Object.fromEntries(Object.entries(address).filter(([, value]) => value !== undefined).map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value])) as Record<string, any>; }
-  private assertRecipient(address: Record<string, any>) { if (!address.name || !address.city || !address.country || !address.postcode || (!address.address_1 && !address.address_2 && !address.address_3) || (!address.tel && !address.mobile)) throw new BadRequestException('to_address 必须填写 name、city、country、postcode、至少一个地址字段，以及 tel 或 mobile'); }
+  private cleanAddress(address: OpenAddressDto): OpenAddressDto & Record<string, unknown> {
+    return Object.fromEntries(Object.entries(address)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value]));
+  }
+  private validateRecipient(address: OpenAddressDto) {
+    const phone = address.mobile || address.tel;
+    if (!address.name || !address.city || !address.country || !address.postcode || (!address.address_1 && !address.address_2 && !address.address_3) || !phone) {
+      throw new BadRequestException('to_address 必须填写 name、city、country、postcode、至少一个地址字段，以及 tel 或 mobile');
+    }
+    return phone;
+  }
   private async destinationCountryCode(value: string) { const normalized = value.trim(); const englishCode = ENGLISH_COUNTRIES[normalized.toLowerCase()]; return this.pricing.resolveDestinationCountry(englishCode ?? normalized); }
   private async countryCode(value: string) { const normalized = value.trim(); if (/^[A-Za-z]{2}$/.test(normalized)) return normalized.toUpperCase(); const countries = await this.pricing.countries(); const chinese = countries.find((country) => country.chineseName === normalized); if (chinese) return chinese.code; const english = ENGLISH_COUNTRIES[normalized.toLowerCase()]; if (english) return english; throw new BadRequestException(`无法识别国家：${value}`); }
   private labelStatus(order: { shipmentStatus: string; labels: unknown[]; dispatchJob?: { status: string; reasonCode?: string | null } | null }) { if (order.shipmentStatus === 'GENERATED' && order.dispatchJob?.reasonCode === 'LABEL_PROCESSING_FAILED') return 'FAILED'; if (order.shipmentStatus === 'GENERATED' && order.labels.length) return 'READY'; if (order.shipmentStatus === 'UNKNOWN' || order.dispatchJob?.status === 'UNKNOWN') return 'UNKNOWN'; if (order.shipmentStatus === 'FAILED' || order.dispatchJob?.status === 'FAILED' || order.dispatchJob?.status === 'BLOCKED') return 'FAILED'; return 'PENDING'; }
-  private accepted(order: { orderNo: string; clientReference: string | null; dispatchJob?: unknown }) { const base = `/api/open/v1/shipments/${encodeURIComponent(order.orderNo)}/label`; return { shipment: { shipment_id: order.orderNo, client_reference: order.clientReference, label_status: 'PENDING', label_status_message: this.labelStatusMessage('PENDING'), dispatch: { status: 'PENDING', stage: 'QUEUED', message: '下单成功，正在等待面单生成', reasonCode: 'QUEUED', retryAllowed: false }, label_status_url: base, label_download_url: `${base}/download` } }; }
+  private accepted(order: { orderNo: string; clientReference: string | null; dispatchJob?: unknown }) {
+    const base = `/api/open/v1/shipments/${encodeURIComponent(order.orderNo)}/label`;
+    const message = this.labelStatusMessage('PENDING');
+    return { shipment: {
+      shipment_id: order.orderNo, client_reference: order.clientReference, label_status: 'PENDING', label_status_message: message,
+      dispatch: { status: 'PENDING', stage: 'QUEUED', message, reasonCode: 'QUEUED', retryAllowed: false },
+      label_status_url: base, label_download_url: `${base}/download`,
+    } };
+  }
   private labelStatusMessage(status: 'PENDING' | 'READY' | 'FAILED' | 'UNKNOWN') {
-    return { PENDING: '下单成功，正在等待面单生成', READY: '面单已生成，可下载', FAILED: '面单生成失败，请查看失败原因', UNKNOWN: '面单生成结果未知，请联系客服核查' }[status];
+    return { PENDING: '订单已受理，正在等待面单生成', READY: '面单已生成，可下载', FAILED: '面单生成失败，请查看失败原因', UNKNOWN: '面单生成结果未知，请联系客服核查' }[status];
   }
   private hash(value: string) { return createHash('sha256').update(value).digest('hex'); }
   private canonical(value: unknown): string { if (Array.isArray(value)) return `[${value.map((item) => this.canonical(item)).join(',')}]`; if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${this.canonical(item)}`).join(',')}}`; return JSON.stringify(value); }

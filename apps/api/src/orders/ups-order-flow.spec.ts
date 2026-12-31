@@ -231,6 +231,56 @@ test('Open API leaves long addresses for driver-specific splitting and downloads
   await assert.rejects(open.labelFile(customer, 'ORD-1'), /多个面单/); assert.equal((await open.labelFile(customer, 'ORD-1', 'label2')).id, 'label2');
   owned = false; await assert.rejects(open.labelFile(customer, 'ORD-1', 'label1'), /无权访问/);
 });
+
+test('Open API saves the nonblank FedEx contact phone before accepting and queuing the shipment', async () => {
+  for (const [mobile, expectedPhone] of [
+    ['', '+31201234567'],
+    ['  ', '+31201234567'],
+    [' +31612345678 ', '+31612345678'],
+  ]) {
+    const h = orderHarness();
+    h.resolved.supplier.driverCode = 'FEDEX_RELAY';
+    h.resolved.route.fieldSchema = routeFieldSchema('FEDEX_RELAY', 'NONE', {});
+    const open = new OpenApiShipmentsService(h.db, h.svc, { resolveDestinationCountry: async () => 'NL' } as any, {} as any);
+    const request = plainToInstance(CreateOpenShipmentDto, { shipment: {
+      client_reference: 'ERP-FEDEX-SAMPLE', service: 'FEDEX_SAMPLE', parcel_count: 1, declaration_currency: 'EUR',
+      to_address: {
+        name: 'Demo Recipient', city: 'Amsterdam', country: 'NL', postcode: '1012JS',
+        tel: ' +31201234567 ', mobile, address_1: 'Dam 1',
+      },
+      parcels: [{ client_weight: 1, client_length: 20, client_width: 10, client_height: 10, declarations: [{ name_en: 'Sample' }] }],
+    } });
+    assert.equal((await validate(request, { whitelist: true, forbidNonWhitelisted: true })).length, 0);
+    const accepted = await open.create({ customerId: 'customer1' } as any, 'fedex-contact', request);
+    assert.equal(h.saved().recipientPhone, expectedPhone);
+    assert.equal(h.saved().recipientAddressLine1, 'Dam 1');
+    assert.equal(accepted.shipment.label_status, 'PENDING');
+    assert.equal(accepted.shipment.dispatch.message, '订单已受理，正在等待面单生成');
+    assert.equal(h.ledgers.length, 1);
+    assert.equal(h.counts().enqueues, 1);
+
+    request.shipment.to_address.tel = '';
+    request.shipment.to_address.mobile = '  ';
+    await assert.rejects(open.create({ customerId: 'customer1' } as any, 'missing-contact', request), /tel 或 mobile/);
+    assert.equal(h.savedOrders.length, 1);
+    assert.equal(h.ledgers.length, 1);
+    assert.equal(h.counts().enqueues, 1);
+  }
+});
+
+test('FedEx rejects missing recipient fields before quoting or starting an order transaction', async () => {
+  const h = orderHarness();
+  h.resolved.supplier.driverCode = 'FEDEX_RELAY';
+  h.resolved.route.fieldSchema = routeFieldSchema('FEDEX_RELAY', 'NONE', {});
+  await assert.rejects(
+    h.svc.createForCustomer('customer1', { ...h.input, recipientAddress: 'Dam 1', recipientPhone: ' ' }),
+    /收件人城市、地址和电话为 FedEx 打单必填字段/,
+  );
+  assert.deepEqual(h.counts(), { enqueues: 0, quotes: 0 });
+  assert.equal(h.savedOrders.length, 0);
+  assert.equal(h.ledgers.length, 0);
+});
+
 test('Open API request hash is saved inside the precharge transaction and rejects changed replays', async () => {
   const h = orderHarness(); let record: any; let inTransaction = false;
   h.db.openApiIdempotencyRecord = {

@@ -285,7 +285,7 @@ bash infra/scripts/update-production.sh
 bash infra/scripts/update-production.sh --yes
 ```
 
-数据库变更采用严格白名单，目前仅批准 `migrate-cost-weight-rounding.sql` 及其对应 schema 变更（新增可空 `weightRoundingStepKg Decimal(12,3)` 与正数约束）。脚本同时核对修改路径、迁移完整 Git blob 指纹和 schema 前后指纹；同名 SQL 被修改、其他 schema 差异或新增未知 Prisma 文件都会在备份和部署前被拦截。`--yes` 不绕过这些检查，脚本从不执行 `db push`。
+数据库变更采用严格白名单，已审查收费重进位和待供应商账单重算两项迁移。后者将重算记录的 `reconciliationId` 改为可空，原有外键和记录继续保留。脚本同时核对修改路径、迁移完整 Git blob 指纹和 schema 前后指纹；同名 SQL 被修改、其他 schema 差异或新增未知 Prisma 文件都会在备份和部署前被拦截。`--yes` 不绕过这些检查，脚本从不执行 `db push`。
 
 已审查迁移只在备份成功和镜像构建成功后运行，使用 `ON_ERROR_STOP`、单事务、5 秒锁超时及 60 秒语句超时。失败时 SQL 回滚且不启动新版本；现有数据库字段/约束不兼容时停止，不能把“同名字段存在”等同于迁移成功。已迁移数据库会核验类型、精度、可空性及实际约束，然后跳过 SQL。
 
@@ -293,7 +293,7 @@ bash infra/scripts/update-production.sh --yes
 
 ### 首次从旧版更新脚本升级
 
-旧脚本会在拉取包含数据库变更的提交前拦截。将新版脚本保存到系统临时文件，从外部运行；无需覆盖工作区文件或绕过干净检查。先把本次脚本改动提交并推送到 GitHub，再在服务器执行：
+旧脚本会先获取提交，再在更新工作区前拦截未知数据库变更。将新版脚本保存到系统临时文件，从外部运行；无需覆盖工作区文件或绕过干净检查。先把本次脚本改动提交并推送到 GitHub，再在服务器执行：
 
 ```bash
 cd ~/movixfreight

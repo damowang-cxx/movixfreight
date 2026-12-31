@@ -5,7 +5,8 @@ import { resolve } from 'path';
 
 type Address = { name: string; company: string; phone: string; streetLines: string[]; city: string; postalCode: string; countryCode: string };
 type FedexConnection = { enabled?: boolean; environment?: 'sandbox' | 'production'; baseUrl?: string; shipApiKey?: string; fedexAccountNumber?: string; authHeaderName?: string; shipper?: Address };
-type ConnectorFile = { fedexRelay?: FedexConnection & { profiles?: Record<string, FedexConnection> } };
+type FedexProfile = FedexConnection & { officialTracking?: { clientId?: string; clientSecret?: string } };
+type ConnectorFile = { fedexRelay?: FedexConnection & { profiles?: Record<string, FedexProfile> } };
 
 /**
  * 机密字段始终只从被忽略的本地文件读取。profiles 的键等于供应商连接编号；
@@ -18,7 +19,7 @@ export class FedexRelayConfig {
   private get root() {
     const configured = this.config.get<string>('CONNECTOR_CONFIG_PATH') ?? '../../config/connectors.local.json';
     const filePath = resolve(process.cwd(), configured);
-    if (!existsSync(filePath)) return {} as FedexConnection & { profiles?: Record<string, FedexConnection> };
+    if (!existsSync(filePath)) return {} as NonNullable<ConnectorFile['fedexRelay']>;
     try { return (JSON.parse(readFileSync(filePath, 'utf8')) as ConnectorFile).fedexRelay ?? {}; }
     catch { throw new ServiceUnavailableException('接口配置文件不是有效 JSON'); }
   }
@@ -27,6 +28,19 @@ export class FedexRelayConfig {
     const root = this.root;
     if (profileKey && root.profiles?.[profileKey]) return { ...root, ...root.profiles[profileKey] };
     return root;
+  }
+
+  officialTracking(profileKey: string, environment: 'sandbox' | 'production') {
+    const profile = this.root.profiles?.[profileKey];
+    if (profile?.officialTracking === undefined) return null;
+    if (!profile.enabled || profile.environment !== environment) {
+      throw new ServiceUnavailableException('FedEx 官方查件配置未启用或环境与订单不匹配');
+    }
+    const { clientId, clientSecret } = profile.officialTracking ?? {};
+    if (typeof clientId !== 'string' || !clientId.trim() || typeof clientSecret !== 'string' || !clientSecret.trim()) {
+      throw new ServiceUnavailableException('FedEx 官方查件缺少项目 Client ID 或 Client Secret');
+    }
+    return { clientId: clientId.trim(), clientSecret: clientSecret.trim() };
   }
 
   status(profileKey?: string, requireExactProfile = false) {

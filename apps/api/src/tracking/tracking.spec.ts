@@ -90,7 +90,7 @@ test('admin refresh uses an atomic cooldown condition', async () => {
       },
     },
   };
-  const service = new TrackingService(db, {} as any, {} as any, {} as any, {} as any);
+  const service = new TrackingService(db, {} as any, {} as any, {} as any);
   assert.equal((await service.requestRefresh('order1')).queued, true);
   await assert.rejects(service.requestRefresh('order1'), /5 分钟/);
 });
@@ -102,13 +102,13 @@ test('DPD multi-piece tracking keeps the supplier AWB and combined label number 
     shipmentTracking: { upsert: async ({ create }: any) => { targets.push(create); return create; } },
     $transaction: async (queries: Promise<unknown>[]) => Promise.all(queries),
   };
-  await (new TrackingService(db, {} as any, {} as any, {} as any, {} as any) as any).ensureOrderTargets('order1');
+  await (new TrackingService(db, {} as any, {} as any, {} as any) as any).ensureOrderTargets('order1');
   assert.deepEqual(targets.map(target => [target.trackingNumber, target.boxId]), [['AWB-1', null], ['FORWARD-1', null]]);
 });
 
 test('customer tracking lookup is scoped by customer and an untracked order has an empty timeline', async () => {
   const prisma: any = { order: { findFirst: async ({ where }: any) => where.customerId === 'owner' ? { id: 'id1', orderNo: 'ORD-1', shipmentStatus: 'SUBMITTED', carrierTrackingNumber: null, boxes: [], trackingRecords: [] } : null }, shipmentTracking: { findMany: async () => [] } };
-  const service = new TrackingService(prisma, {} as any, {} as any, {} as any, {} as any);
+  const service = new TrackingService(prisma, {} as any, {} as any, {} as any);
   const owned = await service.detail('ORD-1', 'owner', true);
   assert.equal(owned.shipment_id, 'ORD-1'); assert.deepEqual(owned.packages, []);
   await assert.rejects(service.detail('ORD-1', 'other', true), /无权访问/);
@@ -128,7 +128,7 @@ test('customer tracking detail hides carrier diagnostics while admin retains the
     shipmentTracking: { findMany: async () => [{ orderId: 'order1', status: 'IN_TRANSIT', syncStatus: 'READY', lastSyncedAt: record.lastSyncedAt, publicMessage: null, technicalError: 'PRIVATE_ERROR' }] },
     connectorCallLog: { findMany: async () => [{ createdAt: new Date(), requestPayload: { trackingNumber: '123456' }, responsePayload: { status: 'IN_TRANSIT', eventCount: 1, weightProbe: { weightFields: [{ path: '$.weight', value: '15.7', unit: 'KG' }] } } }] },
   };
-  const service = new TrackingService(db, {} as any, {} as any, {} as any, {} as any);
+  const service = new TrackingService(db, {} as any, {} as any, {} as any);
   const customer = await service.detail('ORD-1', 'owner', true);
   assert.equal(customer.packages[0].events[0].description, '运输中');
   for (const privateValue of ['SECRET_CODE', 'PRIVATE_CARRIER_RESPONSE', 'PRIVATE_ERROR', 'PRIVATE_CARRIER_EVENT', 'SECRET_EVENT_CODE']) {
@@ -155,8 +155,8 @@ test('successful polling stores scans once, preserves order status and stops del
     connectorCallLog: { create: async ({ data }: any) => logs.push(data) },
     $transaction: async (callback: any) => callback(db),
   };
-  const fedex: any = { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => { calls++; return { output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL', description: 'Delivered' }, scanEvents: [{ date: '2026-09-02T10:00:00Z', eventType: 'DL', eventDescription: 'Delivered' }, { date: '2026-09-02T10:00:00Z', eventType: 'DL', eventDescription: 'Delivered' }] }] }] } }; } };
-  const service = new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, fedex, {} as any, {} as any);
+  const fedex: any = { track: async (...args: string[]) => { assert.deepEqual(args, ['FEDEX1', 'PRODUCTION', '876123']); calls++; return { output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL', description: 'Delivered' }, scanEvents: [{ date: '2026-09-02T10:00:00Z', eventType: 'DL', eventDescription: 'Delivered' }, { date: '2026-09-02T10:00:00Z', eventType: 'DL', eventDescription: 'Delivered' }] }] }] } }; } };
+  const service = new TrackingService(db, fedex, {} as any, {} as any);
   await service.syncDue(); await service.syncDue();
   assert.equal(calls, 1); assert.equal(row.status, 'DELIVERED'); assert.equal(row.nextSyncAt, null);
   assert.equal(events.size, 1); assert.equal(row.order.shipmentStatus, 'GENERATED'); assert.equal(logs[0]?.operation, 'TRACK_SHIPMENT');
@@ -171,8 +171,8 @@ test('watched delivered order keeps a bounded follow-up query and logs weight ca
     const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', nextSyncAt: new Date(0), failureCount: 0, order: { orderNo: 'ORD-WATCH', shipmentStatus: 'GENERATED', supplierActualWeightKg: null, supplierRouteSnapshot: null, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
     const logs: any[] = [];
     const db: any = { shipmentTracking: { findMany: async () => [{ id: row.id, status: row.status, order: { orderNo: row.order.orderNo } }], updateMany: async () => ({ count: 1 }), findUniqueOrThrow: async () => row, update: async ({ data }: any) => Object.assign(row, data) }, shipmentTrackingEvent: { upsert: async () => {} }, connectorCallLog: { create: async ({ data }: any) => logs.push(data) }, $transaction: async (callback: any) => callback(db) };
-    const fedex: any = { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => ({ output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL' }, packageWeight: { value: '15.7', units: 'KG' }, scanEvents: [{ date: '2026-11-30T10:00:00Z', eventType: 'DL' }] }] }] } }) };
-    await new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, fedex, {} as any, {} as any).syncDue();
+    const fedex: any = { track: async () => ({ output: { completeTrackResults: [{ trackingNumber: '876123', trackResults: [{ trackingNumberInfo: { trackingNumber: '876123' }, latestStatusDetail: { code: 'DL' }, packageWeight: { value: '15.7', units: 'KG' }, scanEvents: [{ date: '2026-11-30T10:00:00Z', eventType: 'DL' }] }] }] } }) };
+    await new TrackingService(db, fedex, {} as any, {} as any).syncDue();
     assert.equal(row.status, 'DELIVERED');
     assert.ok(row.nextSyncAt > new Date());
     assert.deepEqual(logs[0].responsePayload.weightProbe.weightFields, [{ path: '$.packageWeight.value', value: '15.7', unit: 'KG' }]);
@@ -187,7 +187,7 @@ test('polling error retains last successful status, then cancellation suppresses
   const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', status: 'IN_TRANSIT', nextSyncAt: new Date(0), failureCount: 0, order: { shipmentStatus: 'GENERATED', supplierRouteSnapshot: null, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
   const db: any = { shipmentTracking: { findMany: async () => row.order.shipmentStatus === 'CANCELLED' ? [] : [{ id: row.id }], updateMany: async ({ data }: any) => { Object.assign(row, data); return { count: 1 }; }, findUniqueOrThrow: async () => row, update: async ({ data }: any) => Object.assign(row, data) }, connectorCallLog: { create: async () => {} } };
   let calls = 0;
-  const service = new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => { calls++; throw new Error('temporary upstream failure'); } } as any, {} as any, {} as any);
+  const service = new TrackingService(db, { track: async () => { calls++; throw new Error('temporary upstream failure'); } } as any, {} as any, {} as any);
   await service.syncDue();
   assert.equal(row.status, 'IN_TRANSIT'); assert.equal(row.syncStatus, 'ERROR'); assert.ok(row.nextSyncAt > new Date());
   row.order.shipmentStatus = 'CANCELLED'; await service.syncDue(); assert.equal(calls, 1);
@@ -197,8 +197,8 @@ test('FedEx tracking failure keeps upstream HTTP status and redacted error for a
   const row: any = { id: 'track1', orderId: 'order1', trackingNumber: '876123', driverCode: 'FEDEX_RELAY', status: 'LABEL_CREATED', nextSyncAt: new Date(0), failureCount: 0, order: { orderNo: 'ORD-1', shipmentStatus: 'GENERATED', supplierRouteSnapshot: null, service: { supplier: { id: 'supplier1', code: 'FEDEX1', driverCode: 'FEDEX_RELAY', environment: 'PRODUCTION' } } } };
   const logs: any[] = [];
   const db: any = { shipmentTracking: { findMany: async () => [{ id: row.id }], updateMany: async () => ({ count: 1 }), findUniqueOrThrow: async () => row, update: async ({ data }: any) => Object.assign(row, data) }, connectorCallLog: { create: async ({ data }: any) => logs.push(data) } };
-  const fedex: any = { getAccessToken: async () => ({ accessToken: 'token' }), track: async () => { throw new BadGatewayException({ message: 'FedEx 中转站调用失败', status: 403, errors: [{ code: 'TRACK_DENIED', message: 'Account 123456789 cannot access https://private.example/path' }] }); } };
-  await new TrackingService(db, { status: () => ({ configured: true, environment: 'production' }) } as any, fedex, {} as any, {} as any).syncDue();
+  const fedex: any = { track: async () => { throw new BadGatewayException({ message: 'FedEx 中转站调用失败', status: 403, errors: [{ code: 'TRACK_DENIED', message: 'Account 123456789 cannot access https://private.example/path' }] }); } };
+  await new TrackingService(db, fedex, {} as any, {} as any).syncDue();
   assert.equal(row.syncStatus, 'ERROR');
   assert.equal(row.publicMessage, '轨迹暂时无法更新，已保留上次结果，系统稍后重试');
   assert.equal(logs[0].httpStatus, 403);

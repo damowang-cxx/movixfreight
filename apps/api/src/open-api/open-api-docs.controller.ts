@@ -152,10 +152,10 @@ Idempotency-Key: ERP-ORDER-000001-ATTEMPT-1</pre></div>
     "shipment_id": "ORD-A1B2C3D4E5F6",
     "client_reference": "ERP-ORDER-000001",
     "label_status": "PENDING",
-    "label_status_message": "下单成功，正在等待面单生成",
+    "label_status_message": "订单已受理，正在等待面单生成",
     "dispatch": {
       "status": "PENDING", "stage": "QUEUED",
-      "message": "下单成功，正在等待面单生成",
+      "message": "订单已受理，正在等待面单生成",
       "reasonCode": "QUEUED", "retryAllowed": false
     },
     "label_status_url": "/api/open/v1/shipments/ORD-A1B2C3D4E5F6/label",
@@ -186,7 +186,7 @@ Idempotency-Key: ERP-ORDER-000001-ATTEMPT-1</pre></div>
           <table><thead><tr><th>字段</th><th>类型 / 收件要求</th><th>说明</th></tr></thead><tbody>
             <tr><td>name</td><td>string / 必填</td><td>收件人姓名，按服务字符限制填写。</td></tr>
             <tr><td>company</td><td>string / 可选</td><td>收件公司。</td></tr>
-            <tr><td>tel / mobile</td><td>string / 至少一个</td><td>联系电话，同时提供时优先使用 mobile；建议包含国家区号。</td></tr>
+            <tr><td>tel / mobile</td><td>string / 至少一个非空</td><td>优先使用非空的 mobile。mobile 缺省、为空字符串或仅含空白时使用 tel。建议包含国家区号。</td></tr>
             <tr><td>address_1 / address_2 / address_3</td><td>string / 至少一段非空</td><td>按顺序填写地址，不要省略门牌号。地址长度及可用行数须符合所选服务要求。</td></tr>
             <tr><td>city</td><td>string / 必填</td><td>城市。</td></tr>
             <tr><td>state / state_code</td><td>string / 按目的地要求</td><td>省州名称或代码；同时提供时优先使用 state_code。</td></tr>
@@ -222,7 +222,7 @@ Idempotency-Key: ERP-ORDER-000001-ATTEMPT-1</pre></div>
     "shipment_id": "ORD-A1B2C3D4E5F6",
     "client_reference": "ERP-ORDER-000001",
     "label_status": "PENDING",
-    "label_status_message": "下单成功，正在等待面单生成",
+    "label_status_message": "订单已受理，正在等待面单生成",
     "dispatch": { "status": "CREATING", "stage": "CREATING",
       "message": "正在生成面单", "retryAllowed": false },
     "transfer_number": null, "label_count": 0, "labels": [],
